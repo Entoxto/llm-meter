@@ -50,7 +50,12 @@ Item {
                 RowLayout { anchors.fill: parent; anchors.margins: 14; spacing: 13
                     StudioIcon { name: "cube"; width: 23; height: 23 }
                     ColumnLayout { Layout.fillWidth: true; spacing: 3
-                        RowLayout { Layout.fillWidth: true; Text { Layout.fillWidth: true; elide: Text.ElideRight; text: host.modelName(); color: Theme.text; font.pixelSize: 15 } Text { text: "●  " + host.statusText(); color: host.statusColor(); font.pixelSize: 12 } }
+                        RowLayout { Layout.fillWidth: true; spacing: 8
+                            Text { Layout.fillWidth: true; elide: Text.ElideRight; text: host.modelName(); textFormat: Text.PlainText; color: Theme.text; font.pixelSize: 15 }
+                            Text { text: "●  " + host.statusText(); color: host.statusColor(); font.pixelSize: 12 }
+                            StudioButton { objectName: "stopModelInChat"; visible: host.running(); action: host.stopModelAction; danger: true; buttonHeight: 26; font.pixelSize: 12
+                                Accessible.description: "Остановить сессию и выгрузить модель из памяти" }
+                        }
                         Text { text: "Контекст: " + host.contextText() + (page.v(bridge.session,"vision_available",false) ? " · Изображения доступны" : " · Только текст"); color: Theme.muted; font.pixelSize: 12 }
                     }
                     StudioButton { text: "Настройки модели"; iconName: "settings"; subtle: true; onClicked: host.navigate(0) }
@@ -109,7 +114,7 @@ Item {
             }
         }
     }
-    Dialog { id: deleteDialog; property string conversationId: ""; title: "Удалить диалог?"; modal: true; anchors.centerIn: parent; standardButtons: Dialog.Yes | Dialog.Cancel; onAccepted: bridge.deleteConversation(conversationId)
+    Dialog { width: 400; id: deleteDialog; property string conversationId: ""; title: "Удалить диалог?"; modal: true; anchors.centerIn: parent; standardButtons: Dialog.Yes | Dialog.Cancel; onAccepted: bridge.deleteConversation(conversationId)
         contentItem: Text { text: "Диалог будет удалён из локальной истории."; color: Theme.text }
         background: Rectangle { color: Theme.panel2; border.color: Theme.border; radius: 6 }
     }

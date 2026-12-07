@@ -336,15 +336,20 @@ class EngineTests(unittest.TestCase):
             path.write_text(
                 'llama_model_loader: loaded meta data from C:/models/old.gguf (version GGUF V3)\n'
                 'load_tensors: CUDA0 model buffer size = 999 MiB\n'
+                'impl: CUDA0 MoE cache size = 2047.00 MiB for 13312.00 MiB of host experts\n'
                 'llama_model_loader: loaded meta data from C:/models/test.gguf (version GGUF V3)\n'
                 'load_tensors: CUDA0 model buffer size = 1024 MiB\n'
                 'load_tensors: CUDA_Host model buffer size = 2 MiB\n'
                 'load_tensors: CPU_Mapped model buffer size = 512 MiB\n'
-                'load_tensors: offloaded 10/20 layers to GPU\n', encoding="utf-8")
+                'load_tensors: offloaded 10/20 layers to GPU\n'
+                'impl: CUDA0 MoE cache size = 4095.00 MiB for 13312.00 MiB of host experts, 0% of the misses on the CPU\n',
+                encoding="utf-8")
             result = log_memory(path, "C:/models/test.gguf")
             self.assertEqual(result["vram_bytes"], GIB)
             self.assertEqual(result["ram_estimate_bytes"], 514 * 1024 ** 2)
             self.assertEqual(result["offload_layers"], 10)
+            self.assertEqual(result["moe_cache"], [
+                {"device": "CUDA0", "capacity_mib": 4095.0, "host_experts_mib": 13312.0}])
             self.assertIsNone(result["gpu_percent"])
             with self.assertRaises(ValueError):
                 log_memory(path, "C:/models/wrong.gguf")

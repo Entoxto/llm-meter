@@ -31,6 +31,7 @@ class ExperimentDesktopTests(unittest.TestCase):
         from model_studio.benchmarks.experiment import experiment_candidates
         self._model()
         self.studio.ensureResearchDraft()
+        self.studio.setResearchOption("mode", "manual")
         engine = QJSEngine()
         engine.setObjectOwnership(self.studio, QJSEngine.ObjectOwnership.CppOwnership)
         engine.globalObject().setProperty("studio", engine.newQObject(self.studio))
@@ -47,9 +48,25 @@ class ExperimentDesktopTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "контекст"):
             experiment_candidates(config, plan)
 
+    def test_adaptive_plan_uses_goal_budget_and_model_limit(self):
+        self._model()
+        self.studio._values["models"][0]["context_limit"] = 65536
+        self.studio.ensureResearchDraft()
+        self.assertEqual(self.studio.experiments.plan()[1]["goal"], "opencode")
+        self.studio.setResearchOption("goal", "documents")
+        self.assertNotIn("budget_seconds", self.studio.experiments.plan()[1])
+        self.studio.setResearchOption("budget_seconds", 600.0)
+        self.studio.setResearchOption("max_context", 32768.0)
+        config, plan = self.studio.experiments.plan()
+        self.assertEqual(config.model_id, self.studio.selectedModel["id"])
+        self.assertEqual(plan, {"mode": "adaptive", "goal": "documents", "budget_seconds": 600,
+                                "model_context_limit": 65536, "max_context": 32768,
+                                "runs": 1, "acknowledged_external": True})
+
     def test_late_preview_cannot_replace_newer_draft(self):
         self._model()
         self.studio.ensureResearchDraft()
+        self.studio.setResearchOption("mode", "manual")
         self.studio.experiments.timer.stop()
         with patch("model_studio.benchmarks.experiment.preview_experiment", return_value={"total": 1, "signature": "old"}):
             self.studio.experiments.preview()
@@ -71,19 +88,39 @@ class ExperimentDesktopTests(unittest.TestCase):
         self.assertEqual(self.studio.researchDraft["mtp_variants"], [0, 2])
         self.assertEqual(self.studio.selectedModel["id"], first["id"])
 
+    def test_archived_model_history_preserves_draft_and_ignores_stale_load(self):
+        active = self._model()
+        self.studio.ensureResearchDraft()
+        previous_load = next(k for k in self.workers.jobs if k.startswith("experiment_history:"))
+        archive = self.store.upsert_model({"backend": "gguf", "path": str(self.root / "old.gguf"),
+                                          "name": "Архивная модель", "available": False})
+        self.studio._values["models"].append(archive)
+        row = self.store.save_result({"model_id": archive["id"], "status": "completed",
+                                      "config": {"context": 32768}, "summary": {"median_scenario_seconds": 42}})
+        self.studio.selectHistoryModel(archive["id"])
+        latest_load = next(k for k in self.workers.jobs if k.startswith("experiment_history:") and k != previous_load)
+        for key in (latest_load, previous_load):
+            self.workers.complete(key)
+            self.studio._pump()
+        self.assertEqual([r["id"] for r in self.studio.experimentResults], [row["id"]])
+        self.assertIn(row["id"], self.studio.experiments.report("history"))
+        self.assertEqual(self.studio.researchDraft["model_id"], active["id"])
+        self.assertEqual(self.studio.selectedModel["id"], active["id"])
+
     def test_report_snapshot_does_not_follow_later_selection(self):
         model = self._model()
         self.studio.ensureResearchDraft()
         row = self.store.save_result({"model_id": model["id"], "status": "completed",
             "config": {"context": 32768}, "summary": {"median_scenario_seconds": 42}})
         snapshot = self.studio.experiments.report_snapshot()
-        self.studio._values["researchDraft"]["model_id"] = "different"
+        self.studio._values["historyModelId"] = "different"
         text = self.studio.experiments.report("history", snapshot)
         self.assertIn(row["id"], text)
 
     def test_start_passes_research_snapshot_and_signature(self):
         self._model()
         self.studio.ensureResearchDraft()
+        self.studio.setResearchOption("mode", "manual")
         self.studio.experiments.timer.stop()
         self.studio.setDraft("context", 98304)
         self.studio._values["researchPreview"] = {"status": "ready", "signature": "reviewed", "checks_total": 1}
@@ -98,6 +135,7 @@ class ExperimentDesktopTests(unittest.TestCase):
     def test_editing_after_start_confirmation_does_not_launch_stale_plan(self):
         self._model()
         self.studio.ensureResearchDraft()
+        self.studio.setResearchOption("mode", "manual")
         self.studio.experiments.timer.stop()
         self.studio._values["session"] = {"status": "ready"}
         self.studio._values["researchPreview"] = {"status": "ready", "signature": "reviewed", "checks_total": 1}
@@ -138,6 +176,56 @@ class ExperimentDesktopTests(unittest.TestCase):
             "environment": env})
         self.studio._environment = env
         return model, result
+
+    def test_launch_winner_starts_saved_runtime_and_opens_chat(self):
+        model, result = self._saved_gguf_result()
+        self.studio._values.update(page=3, experimentResults=[result])
+        self.studio.launchResult(result["id"], "chat")
+        self.assertEqual(self.core.started, [])
+        self.workers.complete("apply_saved_result")
+        self.studio._pump()
+        self.workers.complete("start")
+        self.studio._pump()
+        self.assertEqual(self.studio.page, 1)
+        used = self.core.started[0]
+        self.assertEqual((used.context, list(used.extra_args)), (65536, ["--flash-attn", "off"]))
+        self.assertEqual(self.store.settings()["applied_launch_profiles"][model["id"]]["context"], 65536)
+
+    def test_moe_cache_winner_is_applied_and_scoped_to_its_saved_model_profile(self):
+        from copy import deepcopy
+
+        model, result = self._saved_gguf_result()
+        other = self.store.upsert_model({"backend": "gguf", "path": str(self.root / "other.gguf"),
+            "available": True, "identity_verified": True, "digest": "another"})
+        profile_args = ["--flash-attn", "off", "--moe-cache-mib", "4096", "--jinja"]
+        winner_args = ["--flash-attn", "off", "--moe-cache-mib", "5120", "--jinja"]
+        settings = self.studio.settings
+        settings["runtime_profiles"]["saved"]["extra_args"] = profile_args
+        settings["model_profiles"] = {other["path"]: "saved"}
+        row = {**result, "config": {**result["config"], "extra_args": winner_args}}
+        self.studio._values.update(settings=settings, models=[model, other], page=3, experimentResults=[row])
+        self.studio.launchResult(row["id"], "chat")
+        self.workers.complete("apply_saved_result")
+        self.studio._pump()
+        self.workers.complete("start")
+        self.studio._pump()
+        self.assertEqual(self.studio.page, 1)
+        self.assertEqual(list(self.core.started[0].extra_args), winner_args)
+
+        saved = self.store.settings()
+        self.assertEqual(saved["runtime_profiles"]["saved"]["extra_args"], profile_args)
+        self.studio._values["settings"] = deepcopy(saved)
+        self.studio._select(other)
+        self.assertEqual(list(self.studio._config().extra_args), profile_args)
+        self.studio._select(model)
+        self.studio.startModel()
+        self.workers.complete("start")
+        self.studio._pump()
+        self.assertEqual(list(self.core.started[1].extra_args), winner_args)
+
+        edited_args = ["--flash-attn", "on", "--moe-cache-mib", "6144", "--jinja"]
+        self.studio._values["settings"]["runtime_profiles"]["saved"]["extra_args"] = edited_args
+        self.assertEqual(list(self.studio._config().extra_args), edited_args)
 
     def test_recommendation_loads_full_model_history_and_applies_saved_runtime(self):
         model, result = self._saved_gguf_result()
@@ -221,3 +309,141 @@ class ExperimentDesktopTests(unittest.TestCase):
         self.assertEqual(combined["speed_created_at"], "2026-09-20")
         self.assertEqual(combined["long_created_at"], "2026-09-26")
         self.assertIn(partial["id"], [r["id"] for r in rows])
+
+    def test_interactive_result_projection_keeps_slot_history_and_timings_separate(self):
+        model = self._model()
+        self.studio.ensureResearchDraft()
+        self.studio.experiments.timer.stop()
+        config = self.studio._config().to_dict()
+        plan = {"mode": "adaptive", "goal": "opencode", "base_config": config}
+        old_job = self.store.create_research(plan)
+        job = self.store.create_research(plan)
+        winner = self.store.save_result({"model_id": model["id"], "research_id": job["id"],
+            "config": config, "status": "completed", "summary": {"median_ttft_seconds": 0.4,
+            "median_scenario_seconds": 9.0, "median_tokens_per_second": 64.0}})
+        metadata = {"selection_policy": "opencode_interactive_v2", "winner_result_id": winner["id"],
+                    "largest_observed_context": 65536, "winner_history_target_tokens": 8192,
+                    "winner_long_context_accepted_tokens": 8100, "winner_first_tool_seconds": 13.0,
+                    "winner_followup_seconds": 4.0, "winner_followup_cached_tokens": 0,
+                    "winner_first_tool_completed_seconds": 14.5}
+        self.store.update_research(job["id"], metadata)
+        self.studio.setExperimentScope(job["id"])
+        self.workers.complete("experiment_history:" + str(self.studio.experiments.history_revision))
+        self.studio._pump()
+        jobs = {row["id"]: row for row in self.studio.experimentJobs}
+        self.assertEqual({key: jobs[job["id"]][key] for key in metadata}, metadata)
+        self.assertNotIn("selection_policy", jobs[old_job["id"]])
+        row = next(r for r in self.studio.experimentResults if r["id"] == winner["id"])
+        self.assertEqual((row["cold_ttft"], row["scenario_seconds"], row["decode_tps"]), (0.4, 9.0, 64.0))
+
+    def test_mtp_control_pair_requires_unchanged_window_projector_environment_and_workload(self):
+        from model_studio.desktop.experiments import _mtp_control_pair
+
+        config = {"context": 32768, "managed": True, "mtp": False, "draft": 2, "mmproj": "projector.gguf"}
+        winner = {"id": "off", "config": config, "effective_config": config, "status": "completed",
+                  "effective_config_verified": True, "comparison_eligible": True, "adaptive_goal": "opencode",
+                  "environment": {"verified": True, "hardware": "GPU", "runtime_build": "runtime"},
+                  "artifact": {"identity_verified": True, "digest": "model", "projector": {"digest": "projector"}},
+                  "workload": {"signature": "same-workload", "runs_requested": 2},
+                  "summary": {"median_scenario_seconds": 10.1}, "goal_evidence": {"validated": True},
+                  "scenario_seconds": 10.1, "decode_tps": 50.0, "runs": [{}, {}]}
+        enabled = {**winner, "id": "on", "config": {**config, "mtp": True}, "effective_config": {**config, "mtp": True},
+                   "summary": {"median_scenario_seconds": 11.5}, "scenario_seconds": 11.5, "decode_tps": 65.0}
+        job = {"winner_result_id": "off", "completed_steps": [{"result_id": "off"}, {"result_id": "on"}]}
+        self.assertEqual(_mtp_control_pair(job, [winner, enabled]), [
+            {"mtp": False, "draft": 2, "seconds": 10.1, "decode_tps": 50.0, "runs": 2},
+            {"mtp": True, "draft": 2, "seconds": 11.5, "decode_tps": 65.0, "runs": 2}])
+        repeat = {**winner, "id": "off-repeat"}
+        job["completed_steps"].append({"result_id": repeat["id"], "stage": "confirmation"})
+        compared = _mtp_control_pair(job, [winner, enabled, repeat])
+        self.assertEqual(compared[0]["confirmation"], {"seconds": 10.1, "decode_tps": 50.0, "runs": 2})
+        self.assertNotIn("confirmation", compared[1])
+        job["completed_steps"][-1]["reused"] = True
+        self.assertNotIn("confirmation", _mtp_control_pair(job, [winner, enabled, repeat])[0])
+        for field, difference in (
+            ("config", {"context": 65536}), ("effective_config", {"context": 65536}),
+            ("artifact", {"projector": {"digest": "different"}}), ("environment", {"runtime_build": "different"}),
+            ("workload", {"signature": "different"}),
+        ):
+            with self.subTest(field=field):
+                self.assertEqual(_mtp_control_pair(job, [winner, {**enabled, field: {**enabled[field], **difference}}]), [])
+
+    def test_window_candidate_projection_preserves_saved_winner_and_keeps_launchable_row(self):
+        model = self._model()
+        self.studio.ensureResearchDraft()
+        self.studio.experiments.timer.stop()
+        config = self.studio._config().to_dict()
+        job = self.store.create_research({"mode": "adaptive", "goal": "opencode", "base_config": config})
+        rows = [self.store.save_result({"model_id": model["id"], "research_id": job["id"],
+            "config": {**config, "context": context}, "effective_config": {**config, "context": context},
+            "status": "completed", "summary": {"median_scenario_seconds": seconds}})
+            for context, seconds in ((32768, 11.0), (131072, 11.1))]
+        self.store.update_research(job["id"], {"selection_policy": "opencode_interactive_v2",
+                                               "winner_result_id": rows[0]["id"], "partial": True})
+        with patch("model_studio.benchmarks.recommendations.current_window_candidate",
+                   side_effect=lambda job, candidates: next(row for row in candidates if row["id"] == rows[1]["id"])):
+            self.studio.setExperimentScope(job["id"])
+            self.workers.complete("experiment_history:" + str(self.studio.experiments.history_revision))
+            self.studio._pump()
+        projected = next(row for row in self.studio.experimentJobs if row["id"] == job["id"])
+        self.assertEqual(projected["winner_result_id"], rows[0]["id"])
+        self.assertEqual(projected["current_window_candidate"]["id"], rows[1]["id"])
+        self.assertIn(rows[1]["id"], [row["id"] for row in self.studio.experimentResults])
+        saved = next(row for row in self.store.research_jobs() if row["id"] == job["id"])
+        self.assertEqual(saved["winner_result_id"], rows[0]["id"])
+        self.assertNotIn("current_window_candidate", saved)
+
+    def test_mtp_time_assessment_uses_practical_margin_and_requires_paired_confirmation(self):
+        from model_studio.desktop.experiments import _mtp_time_assessment
+
+        for off, on in ((6.61, 6.78), (6.0, 8.0), (40.0, 43.0)):
+            with self.subTest(off=off, on=on):
+                self.assertEqual(_mtp_time_assessment([{"seconds": off}, {"seconds": on}]), "tied")
+        self.assertEqual(_mtp_time_assessment([{"seconds": 6}, {"seconds": 9}]), "unconfirmed")
+        self.assertEqual(_mtp_time_assessment([
+            {"seconds": 6, "confirmation": {"seconds": 6.1}},
+            {"seconds": 9, "confirmation": {"seconds": 9.0}},
+        ]), "off_faster")
+        self.assertEqual(_mtp_time_assessment([
+            {"seconds": 6, "confirmation": {"seconds": 6.1}},
+            {"seconds": 9, "confirmation": {"seconds": 8.0}},
+        ]), "unconfirmed")
+        self.assertEqual(_mtp_time_assessment([
+            {"seconds": 6, "confirmation": {"seconds": 9}},
+            {"seconds": 9, "confirmation": {"seconds": 6}},
+        ]), "unconfirmed")
+
+    def test_long_session_link_prefers_current_and_keeps_v1_in_scoped_history(self):
+        from model_studio.benchmarks import deep_session_run
+        from model_studio.benchmarks.adaptive_workload import OPENCODE_METHOD
+        from model_studio.configuration import LaunchConfig
+        from test_studio_deep_session_run import measurements
+
+        model = self._model()
+        self.studio.ensureResearchDraft()
+        self.studio.experiments.timer.stop()
+        config = LaunchConfig("model.gguf", executable="server", model_id=model["id"], context=131072).to_dict()
+        environment = {"verified": True, "backend": "llama.cpp", "host": config["host"],
+                       "runtime_build": "fixture", "hardware": "fixture", "driver": "fixture"}
+        job = self.store.create_research({"mode": "adaptive", "goal": "opencode", "base_config": config})
+        winner = self.store.save_result({
+            "model_id": model["id"], "research_id": job["id"], "config": config, "effective_config": config,
+            "effective_config_verified": True, "status": "completed", "summary": {"median_scenario_seconds": 9.0},
+            "artifact": {"identity_verified": True, "digest": "fixture"}, "environment": environment,
+            "comparison_eligible": True, "workload": {"method": OPENCODE_METHOD, "signature": "fixture"},
+        })
+        archived = self.store.save_result(deep_session_run.build_deep_session_result(winner, measurements(legacy=True)))
+        current = self.store.save_result(deep_session_run.build_deep_session_result(winner, measurements(found=0)))
+        self.store.update_research(job["id"], {"winner_result_id": winner["id"]})
+
+        self.studio.setExperimentScope(job["id"])
+        self.workers.complete("experiment_history:" + str(self.studio.experiments.history_revision))
+        self.studio._pump()
+        selected = next(row for row in self.studio.experimentJobs if row["id"] == job["id"])
+        self.assertTrue(selected["deep_session_supported"])
+        self.assertEqual(selected["deep_session"]["result_id"], current["id"])
+        self.assertEqual(selected["deep_session"]["fact_check"]["found"], 0)
+        by_id = {row["id"]: row["deep_session_view"] for row in self.studio.experimentResults if row.get("deep_session_view")}
+        self.assertEqual(set(by_id), {archived["id"], current["id"]})
+        self.assertTrue(by_id[archived["id"]]["needs_fact_check"])
+        self.assertFalse(by_id[current["id"]]["needs_fact_check"])

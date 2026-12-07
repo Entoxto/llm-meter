@@ -6,6 +6,7 @@ Item {
     property string selectedId: ""
     property string placeholder: "Выберите…"
     property string iconName: "search"
+    readonly property alias popupVisible: popup.visible
     signal selected(string id)
     implicitHeight: Theme.controlHeight
     implicitWidth: 240
@@ -73,7 +74,8 @@ Item {
         let q=search.text.toLowerCase()
         for (let i=0; i<entries.length; i++) {
             let e=entries[i], n=nameOf(e)
-            if (n.toLowerCase().indexOf(q)>=0) filtered.append({label:n, key:idOf(e)})
+            if ([n,e.filename,e.tag].some(label => String(label || "").toLowerCase().includes(q)))
+                filtered.append({label:n, key:idOf(e)})
         }
     }
     onEntriesChanged: rebuild()

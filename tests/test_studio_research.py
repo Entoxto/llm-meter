@@ -650,6 +650,64 @@ class ResearchTests(unittest.TestCase):
         self.assertEqual(context_step["config"]["context"], 65536)
         self.assertEqual(probe.call_count, 1)  # no huge prompt for each MTP toggle
 
+    def test_mtp_hint_compares_drafts_against_their_own_control(self):
+        from model_studio.benchmarks.recommendations import historical_mtp_draft
+        cfg = {"context": 131072, "backend": "llama.cpp", "managed": True}
+        def result(draft, speed, signature="agent"):
+            applied = {**cfg, "mtp": bool(draft), "draft": draft or 2}
+            return {"model_id": "m", "config": applied, "effective_config": applied,
+                    "effective_config_verified": True, "comparison_eligible": True, "status": "completed",
+                    "artifact": {"identity_verified": True, "digest": "abc"},
+                    "environment": {"verified": True, "runtime_build": "llama", "hardware": "gpu", "driver": "d"},
+                    "workload": {"method": METHOD, "signature": signature},
+                    "summary": {"median_tokens_per_second": speed, "median_scenario_seconds": 50}}
+        off = result(0, 59.2)
+        history = [off, result(1, 70), result(2, 74.8), result(4, 59.9), result(4, 144, "unpaired")]
+        self.assertEqual(historical_mtp_draft(off, history), 2)
+        self.assertIsNone(historical_mtp_draft(off, history[1:]))
+        changed = {**off, "config": {**off["config"], "mmproj": "projector.gguf"}}
+        self.assertIsNone(historical_mtp_draft(changed, history))
+
+    def test_previous_partial_job_offers_larger_measured_window_without_changing_saved_winner(self):
+        from model_studio.benchmarks.adaptive_workload import OPENCODE_METHOD
+        from model_studio.benchmarks.recommendations import current_window_candidate, saved_goal_profiles
+        cfg = self.config.to_dict()
+        env = {"verified": True, "runtime_build": "llama", "hardware": "gpu", "driver": "d"}
+        def result(k, seconds):
+            profile = {**cfg, "context": k * 1024}
+            return {"id": str(k), "model_id": cfg["model_id"], "config": profile, "effective_config": profile,
+                    "effective_config_verified": True, "comparison_eligible": True, "status": "completed",
+                    "environment": env, "artifact": {"identity_verified": True, "digest": "abc"},
+                    "summary": {"median_scenario_seconds": seconds}, "goal_evidence": {"validated": True},
+                    "adaptive_goal": "opencode", "workload": {"method": OPENCODE_METHOD, "signature": "same"}}
+        rows = [result(32, 6.61), result(96, 6.40), result(128, 6.52), result(256, 23.51), result(512, 6.50)]
+        rows[-1]["workload"] = {**rows[-1]["workload"], "signature": "incomparable"}
+        job = {"goal": "opencode", "selection_policy": "opencode_interactive_v2", "status": "completed",
+               "partial": True, "winner_result_id": "32", "completed_steps": [{"result_id": r["id"]} for r in rows]}
+        self.assertEqual(current_window_candidate(job, rows)["id"], "128")
+        card, = saved_goal_profiles(rows, [job], cfg, env)
+        self.assertEqual((card["result_id"], card["context"], card["partial"]), ("128", 131072, True))
+        self.assertIsNone(card["tested_input"])
+        self.assertEqual(job["winner_result_id"], "32")
+        self.assertIsNone(current_window_candidate({**job, "winner_long_context_verified": True}, rows))
+
+    def test_opencode_launch_profile_uses_the_method_of_its_saved_job(self):
+        from model_studio.benchmarks.adaptive_workload import METHOD as legacy, OPENCODE_METHOD
+        from model_studio.benchmarks.recommendations import saved_goal_profiles
+        env = {"verified": True, "runtime_build": "llama", "hardware": "gpu", "driver": "d"}
+        cfg = self.config.to_dict()
+        row = {"id": "w", "model_id": cfg["model_id"], "config": cfg, "effective_config": cfg,
+               "effective_config_verified": True, "comparison_eligible": True, "status": "completed",
+               "environment": env, "artifact": {"identity_verified": True, "digest": "abc"},
+               "summary": {"median_scenario_seconds": 9}, "goal_evidence": {"validated": True}}
+        for policy, method in (("opencode_long_first_v1", f"{legacy}:opencode"),
+                               ("opencode_interactive_v2", OPENCODE_METHOD)):
+            job = {"goal": "opencode", "selection_policy": policy, "winner_result_id": "w"}
+            measured = {**row, "workload": {"method": method, "signature": "sig"}}
+            cards = saved_goal_profiles([measured], [job], cfg, env)
+            self.assertEqual([card["result_id"] for card in cards], ["w"])
+            self.assertIsNone(cards[0]["tested_input"])
+
     def test_quick_result_evidence_can_yield_speed_recommendation(self):
         measured = {"status": "completed", "model_id": self.config.model_id,
                     "runtime_model_id": "tag", "server_version": "ollama-1",
@@ -683,6 +741,25 @@ class ResearchTests(unittest.TestCase):
                  "warnings": ["short output"]}
         with patch("model_studio.benchmarks.research._gpu_signature", return_value=("GPU-A:1000MiB", "D1")):
             self.assertFalse(prepare_result(self.store, self.config, short)["comparison_eligible"])
+
+    def test_mtp_verification_accepts_observed_turn_when_aggregate_is_missing(self):
+        from dataclasses import replace
+
+        config, _, environment, _ = self._mtp_setup()
+        config = replace(config, mtp=True)
+        measured = {"status": "completed", "requested_runs": 1, "requested_tokens_per_run": 1,
+                    "placement_after_warmup": {"context_length": config.context}}
+        values = {"tokens": 64, "generation_seconds": 2.0, "tokens_per_second": 32.0,
+                  "draft_n": None}
+        with patch("model_studio.benchmarks.research.environment_snapshot", return_value=environment):
+            for count, verified in ((8, True), (0, False), (None, False)):
+                with self.subTest(draft_n=count):
+                    turns = [{"draft_n": count}, {}]
+                    row = prepare_result(self.store, config, {**measured, "runs": [{**values, "turns": turns}]})
+                    self.assertIs(row["effective_config_verified"], verified)
+                    self.assertIs(row["comparison_eligible"], verified)
+                    self.assertIsNone(row["runs"][0]["draft_n"])
+                    self.assertEqual(row["runs"][0]["turns"], turns)
 
     def test_informational_memory_warning_keeps_comparability_and_gpu_sources(self):
         measured = {"status": "completed", "server_version": "llama-build-1",

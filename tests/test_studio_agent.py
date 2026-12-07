@@ -123,17 +123,21 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(runtime.closed, 1)
         self.assertEqual(len(runtime.requests), 1)
 
-    def test_recommendations_choose_elapsed_time_and_exclude_legacy(self):
+    def test_generation_profile_uses_decode_speed_and_excludes_other_workloads(self):
         common = {"status": "completed", "comparison_eligible": True,
                   "effective_config_verified": True, "model_id": "one",
                   "effective_config": {"context": 32768},
                   "artifact": {"identity_verified": True, "digest": "same"},
                   "environment": {"verified": True, "runtime_build": "v1", "hardware": "gpu", "driver": "d1"}}
         quick = {**common, **agent_measurement(duration=10, speed=20), "id": "quick"}
-        slow = {**common, **agent_measurement(duration=30, speed=100), "id": "slow"}
+        slow = {**common, **agent_measurement(duration=30, speed=100), "id": "slow",
+                "effective_config": {"context": 65536}}
         legacy = {**common, "id": "legacy", "workload": {"method": "legacy-short-v2", "signature": "old"},
                   "summary": {"median_tokens_per_second": 10000, "median_scenario_seconds": 1}}
-        self.assertEqual(recommendations([slow, legacy, quick])[0]["result_id"], "quick")
+        card = recommendations([slow, legacy, quick])[0]
+        self.assertEqual(card["result_id"], "slow")
+        self.assertEqual(card["decode_tps"], 100)
+        self.assertEqual(card["comparable_count"], 2)
         self.assertFalse(recommendations([legacy])[0]["available"])
 
 

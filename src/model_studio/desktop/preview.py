@@ -27,7 +27,7 @@ def seed_preview(bridge, page=0):
         "executable": "C:/Models/Prism/llama-server.exe", "runtime_name": model["runtime_name"],
         "context": 32768, "kv_type": "f16", "mtp": False, "draft": 2, "reasoning": "auto",
         "reasoning_budget": None, "gpu_layers": 99, "mmproj": "", "capabilities": model["capabilities"]}
-    bridge._values.update(researchDraft={"model_id": model["id"], "model_name": model["name"],
+    bridge._values.update(historyModelId=model["id"], researchDraft={"model_id": model["id"], "model_name": model["name"],
         "config": config, "contexts": [32768], "kv_types": ["f16"], "mtp_variants": [0],
         "checks": {"speed": True, "long_context": False}, "runs": 1, "skip_existing": True,
         "capabilities": model["capabilities"], "runtime_options": [], "runtime_id": "",

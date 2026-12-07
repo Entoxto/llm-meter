@@ -18,18 +18,24 @@ def _string(value):
     return struct.pack("<Q", len(raw)) + raw
 
 
-def _gguf(path, *, architecture="qwen35", head=True, omit=None):
+def _gguf(path, *, architecture="qwen35", head=True, omit=None, heads=1):
     metadata = [("general.architecture", 8, architecture),
                 (f"{architecture}.block_count", 4, 2),
-                (f"{architecture}.nextn_predict_layers", 4, 1)]
+                (f"{architecture}.nextn_predict_layers", 4, heads)]
     names = []
     if head:
-        names = ["blk.1." + suffix for suffix in (
-            "attn_norm.weight", "post_attention_norm.weight", "attn_output.weight",
-            "attn_q_norm.weight", "attn_k_norm.weight", "attn_q.weight",
-            "attn_k.weight", "attn_v.weight", "ffn_gate.weight", "ffn_down.weight",
-            "ffn_up.weight", "nextn.eh_proj.weight", "nextn.enorm.weight",
-            "nextn.hnorm.weight") if suffix != omit]
+        suffixes = ["attn_output", "attn_q_norm", "attn_k_norm", "attn_q", "attn_k", "attn_v",
+                    "nextn.eh_proj", "nextn.enorm", "nextn.hnorm"]
+        if architecture == "qwen4exp":
+            suffixes += ["nextn.hc_head_norm", "nextn.hc_head_down", "nextn.hc_head_up",
+                         "hc_attn_norm", "hc_attn_up", "hc_attn_down_inject",
+                         "hc_ffn_norm", "hc_ffn_up", "hc_ffn_down_inject",
+                         "indexer.q_norm", "indexer.k_norm", "indexer.q_proj", "indexer.k_proj",
+                         "ffn_gate_inp", "ffn_gate_exps", "ffn_up_exps", "ffn_down_exps",
+                         "ffn_gate_inp_shexp", "ffn_gate_shexp", "ffn_up_shexp", "ffn_down_shexp"]
+        else:
+            suffixes += ["attn_norm", "post_attention_norm", "ffn_gate", "ffn_down", "ffn_up"]
+        names = [f"blk.1.{suffix}.weight" for suffix in suffixes if f"{suffix}.weight" != omit]
     data = b"GGUF" + struct.pack("<IQQ", 3, len(names), len(metadata))
     for key, kind, value in metadata:
         data += _string(key) + struct.pack("<I", kind)
@@ -66,6 +72,22 @@ class MtpInventoryTests(unittest.TestCase):
                 result = gguf_metadata(path)
                 self.assertEqual(result["mtp_model_status"], "unsupported")
                 self.assertFalse(result["mtp_model_evidence"]["required_tensors_present"])
+
+    def test_qwen4_requires_its_single_complete_mtp_block(self):
+        path = self.root / "irrelevant-name.gguf"
+        for options, status in (
+            ({}, "supported"),
+            ({"omit": "nextn.hc_head_up.weight"}, "unsupported"),
+            ({"omit": "ffn_down_exps.weight"}, "unsupported"),
+            ({"heads": 0}, "unsupported"),
+            ({"heads": 2}, "unsupported"),
+        ):
+            with self.subTest(options=options):
+                _gguf(path, architecture="qwen4exp", **options)
+                metadata = gguf_metadata(path)
+                self.assertEqual(metadata["mtp_model_status"], status)
+                self.assertEqual(metadata["mtp_model_evidence"]["required_tensors_present"],
+                                 status == "supported")
 
     def test_unknown_architecture_does_not_inherit_qwen35_tensor_rule(self):
         path = self.root / "other.gguf"

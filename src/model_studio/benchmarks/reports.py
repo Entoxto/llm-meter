@@ -40,7 +40,8 @@ def report_text(result: dict) -> str:
                 ("Применённая конфигурация", "effective_config"),
                 ("Подтверждение контекста", "context_evidence"),
                 ("Среда", "environment"), ("Методика", "workload"),
-                ("Длинный контекст", "long_context"), ("Память", "memory"),
+                ("Проверка выбранной задачи", "goal_evidence"), ("Длинный контекст", "long_context"),
+                ("Замеры длинной сессии", "deep_session"), ("Память", "memory"),
                 ("Метаданные модели и источник памяти", "model_info"),
                 ("Пик GPU во время замеров", "measured_gpu_summary"),
                 ("GPU включая прогрев", "gpu_summary"),
@@ -49,6 +50,21 @@ def report_text(result: dict) -> str:
     for title, key in sections:
         if key in row and row[key] is not None:
             lines += ["", title + ":", json.dumps(row[key], ensure_ascii=False, indent=2, default=str)]
+    if row.get("deep_session"):
+        from .deep_session_run import deep_session_view
+
+        view = deep_session_view(row)
+        fact = view.get("fact_check")
+        if fact:
+            lines += ["", "Извлечение контрольных фактов из длинной истории"]
+            if fact["visible_answer"]:
+                lines.append(f"Найдено {fact['found']} из {fact['required']} фактов.")
+            else:
+                lines.append("Сервер не вернул видимый ответ. Извлечение фактов не подтверждено.")
+        elif view["needs_fact_check"]:
+            lines += ["", "Архивный замер содержит время и счётчики кэша без проверки фактов."]
+        else:
+            lines += ["", "В записи нет подтверждённого результата проверки фактов."]
     for key in ("error", "comparison_limit"):
         if row.get(key):
             lines += ["", f"{key}: {row[key]}"]
@@ -291,6 +307,53 @@ def experiment_report_text(results: list[dict], title: str, research: dict) -> s
     rows = {r["id"]: r for r in results}
     job = _private(research)
     plan = job.get("plan", {})
+    if plan.get("mode") == "adaptive":
+        goal = {"chat": "Чат", "opencode": "OpenCode", "documents": "Длинные документы"}.get(job.get("goal"), "Подбор")
+        winner = rows.get(job.get("winner_result_id"), {})
+        config, metrics = winner.get("config") or {}, winner.get("summary") or {}
+        lines = [_model_cell(title) + " · " + goal, job.get("winner_reason") or job.get("reason") or ""]
+        if winner:
+            from .recommendations import current_window_candidate
+            current = current_window_candidate(research, results)
+            if current:
+                context = current["effective_config"]["context"]
+                duration = current["summary"]["median_scenario_seconds"]
+                lines.extend([f"Актуальная предварительная рекомендация · {context} токенов · {_model_cell(duration)} с за короткую задачу",
+                              "Объём полезной истории на этом профиле пока не подтверждён.", "Исходный результат задания"])
+            lines.extend([f"Выбранное окно · {_model_cell(config.get('context'))} токенов",
+                          f"Скорость генерации · {_model_cell(metrics.get('median_tokens_per_second'))} ток/с"])
+            if job.get("selection_policy") == "opencode_interactive_v2":
+                lines.extend([f"До начала вызова инструмента · {_model_cell(job.get('winner_first_tool_seconds'))} с",
+                              f"До начала ответа после инструмента · {_model_cell(job.get('winner_followup_seconds'))} с"])
+                if job.get("winner_followup_cached_tokens") is not None:
+                    lines.append(f"Токенов из кеша на втором шаге · {job['winner_followup_cached_tokens']}")
+            else:
+                lines.append(f"Первый токен · {_model_cell(metrics.get('median_ttft_seconds'))} с")
+            lines.append(f"Весь сценарий · {_model_cell(metrics.get('median_scenario_seconds'))} с")
+            if config.get("backend") == "llama.cpp" and config.get("managed"):
+                mtp = f"вкл., draft {config.get('draft')}" if config.get("mtp") else "выкл."
+                lines.append(f"Память KV · {config.get('kv_type')} · MTP {mtp} · Рассуждения {config.get('reasoning')}")
+                lines.append(f"Среда · {_model_cell(config.get('runtime_name') or config['backend'])} · Изображения "
+                             + ("вкл." if config.get("mmproj") else "выкл."))
+            if job.get("largest_observed_context"):
+                lines.append(f"Наибольшее открытое окно · {job['largest_observed_context']} токенов")
+            proof = job.get("long_input_attempt") or winner.get("long_context") or {}
+            accepted = job.get("winner_long_context_accepted_tokens") or (proof.get("accepted_tokens") if proof.get("validated") else None)
+            if accepted:
+                lines.append(f"Проверенный длинный ввод · {accepted} токенов")
+            elif proof.get("input_verified") and proof.get("facts_required"):
+                lines.append(f"Принято {proof['accepted_tokens']} токенов. Извлечено фактов · {proof.get('facts_found', '—')}/{proof['facts_required']}")
+            for entry in job.get("context_comparison", []):
+                lines.append(f"Окно {entry['context']} токенов · вся задача {entry['seconds']:.1f} с")
+        if job.get("reason"):
+            lines.append(str(job["reason"]))
+        for step in job.get("completed_steps", []):
+            cfg = step.get("config") or {}
+            details = [str(cfg.get("context", "—")), str(cfg.get("kv_type", "—")),
+                       "MTP " + str(cfg.get("draft")) if cfg.get("mtp") else "MTP выкл.",
+                       str(step.get("reason") or step.get("status", ""))]
+            lines.append(" · ".join(details))
+        return "\n".join(lines)
     steps = list({step.get("key", str(index)): step for index, step in enumerate(job.get("completed_steps", []))}.values())
     lines = ["Модельная студия — итог исследования", _model_cell(title),
              f"Исследование: {job.get('id')}; статус: {job.get('status')}",

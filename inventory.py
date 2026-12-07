@@ -3,6 +3,7 @@ from pathlib import Path
 import datetime as dt
 import json
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -64,25 +65,60 @@ def fingerprint(path):
     return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
 
 
+def _mtp_head_present(architecture, block, tensor_names):
+    prefix = f"blk.{block}."
+    weights = {name[len(prefix):-7] for name in tensor_names
+               if name.startswith(prefix) and name.endswith(".weight")}
+    if not {"nextn.eh_proj", "nextn.enorm", "nextn.hnorm",
+            "attn_output", "attn_q_norm", "attn_k_norm"} <= weights:
+        return False
+    if "attn_qkv" not in weights and not {"attn_q", "attn_k", "attn_v"} <= weights:
+        return False
+
+    dense_ffn = {"ffn_gate", "ffn_down", "ffn_up"} <= weights
+    if architecture == "qwen35":
+        return dense_ffn and {"attn_norm", "post_attention_norm"} <= weights
+
+    # qwen4exp uses a full-attention MTP block with hyper-connections and a QSA indexer.
+    required = {"nextn.hc_head_norm", "nextn.hc_head_down", "nextn.hc_head_up",
+                "hc_attn_norm", "hc_attn_up", "hc_ffn_norm", "hc_ffn_up",
+                "indexer.q_proj", "indexer.k_proj", "indexer.q_norm", "indexer.k_norm"}
+    if not required <= weights:
+        return False
+    for mixer in ("hc_attn", "hc_ffn"):
+        if f"{mixer}_down_inject" not in weights and not {f"{mixer}_down", f"{mixer}_inject"} <= weights:
+            return False
+    moe_ffn = {"ffn_gate_inp", "ffn_down_exps", "ffn_gate_inp_shexp",
+               "ffn_gate_shexp", "ffn_down_shexp", "ffn_up_shexp"} <= weights
+    routed_gate_up = "ffn_gate_up_exps" in weights or {"ffn_gate_exps", "ffn_up_exps"} <= weights
+    return dense_ffn or (moe_ffn and routed_gate_up)
+
+
 def gguf_metadata(path):
     """Read bounded GGUF header and tensor directory, never tensor weights."""
     limit = min(Path(path).stat().st_size, 128 * 1024 * 1024)
     with open(path, "rb") as f:
+        position = 0
+
         def read(n):
-            if n < 0 or f.tell() + n > limit:
+            nonlocal position
+            if n < 0 or position + n > limit:
                 raise ValueError("GGUF metadata повреждены или превышают 128 MiB")
             result = f.read(n)
             if len(result) != n:
                 raise ValueError("Неполный GGUF")
+            position += n
             return result
 
         def number(fmt):
             return struct.unpack("<" + fmt, read(struct.calcsize("<" + fmt)))[0]
 
         def skip(n):
-            if n < 0 or f.tell() + n > limit:
+            nonlocal position
+            if n < 0 or position + n > limit:
                 raise ValueError("Неполный GGUF metadata")
             f.seek(n, 1)
+            position += n
 
         def string(keep=True):
             n = number("Q")
@@ -94,6 +130,22 @@ def gguf_metadata(path):
 
         formats = {0: "B", 1: "b", 2: "H", 3: "h", 4: "I", 5: "i", 6: "f", 7: "?",
                    10: "Q", 11: "q", 12: "d"}
+        string_length = struct.Struct("<Q")
+
+        def skip_strings(count):
+            # Tokenizer arrays can hold hundreds of thousands of strings.
+            # Consume only each entry's length and seek past its contents.
+            nonlocal position
+            read_length, seek = f.read, f.seek
+            for _ in range(count):
+                position += string_length.size
+                if position > limit or len(raw := read_length(string_length.size)) != string_length.size:
+                    raise ValueError("Неполный GGUF metadata")
+                length = string_length.unpack(raw)[0]
+                position += length
+                if position > limit:
+                    raise ValueError("Неполный GGUF metadata")
+                seek(length, 1)
 
         def value(kind, keep=False):
             if kind in formats:
@@ -105,8 +157,7 @@ def gguf_metadata(path):
                 if item in formats:
                     skip(count * struct.calcsize("<" + formats[item]))
                 elif item == 8 and count <= 2000000:
-                    for _ in range(count):
-                        string(False)
+                    skip_strings(count)
                 else:
                     raise ValueError("Неподдерживаемый массив GGUF")
                 return None
@@ -123,8 +174,9 @@ def gguf_metadata(path):
         result = {}
         for _ in range(count):
             key = string()
-            keep = key in ("general.name", "general.architecture", "general.file_type") or key.endswith(
-                (".nextn_predict_layers", ".block_count"))
+            keep = key in ("general.name", "general.architecture", "general.file_type",
+                           "split.no", "split.count", "split.tensors.count") or key.endswith(
+                (".nextn_predict_layers", ".block_count", ".context_length"))
             item = value(number("I"), keep)
             if keep:
                 if key == "general.file_type" and not isinstance(item, int):
@@ -150,28 +202,18 @@ def gguf_metadata(path):
                     "block_count": blocks if type(blocks) is int else None,
                     "head_block": None, "required_tensors_present": False}
         status = "unknown"
-        if architecture == "qwen35":
+        if architecture in ("qwen35", "qwen4exp"):
             status = "unsupported"
-            if type(layers) is int and type(blocks) is int and 0 < layers <= blocks:
-                first_head = blocks - layers
-                evidence["head_block"] = first_head
-                for block in range(first_head, blocks):
-                    prefix = f"blk.{block}."
-                    required = {prefix + suffix for suffix in (
-                        "attn_norm.weight", "post_attention_norm.weight", "attn_output.weight",
-                        "attn_q_norm.weight", "attn_k_norm.weight", "ffn_gate.weight",
-                        "ffn_down.weight", "ffn_up.weight", "nextn.eh_proj.weight",
-                        "nextn.enorm.weight", "nextn.hnorm.weight")}
-                    qkv = {prefix + suffix for suffix in
-                           ("attn_q.weight", "attn_k.weight", "attn_v.weight")}
-                    fused_qkv = prefix + "attn_qkv.weight"
-                    if not required <= tensor_names or not (qkv <= tensor_names or fused_qkv in tensor_names):
+            if (type(layers) is int and type(blocks) is int and 0 < layers <= blocks
+                    and (architecture != "qwen4exp" or layers == 1)):
+                for block in range(blocks - layers, blocks):
+                    if _mtp_head_present(architecture, block, tensor_names):
+                        evidence.update(head_block=block, required_tensors_present=True)
+                        status = "supported"
                         break
-                else:
-                    evidence["required_tensors_present"] = True
-                    status = "supported"
         result["mtp_model_status"] = status
         result["mtp_model_evidence"] = evidence
+        result["tensor_count"] = tensor_count
         quant = result.get("general.file_type")
         result["quant"] = QUANTS.get(quant, f"тип {quant}" if quant is not None else None)
         return result
@@ -190,7 +232,8 @@ def scan_gguf(directories, known_files=()):
             continue
         for current, dirs, files in os.walk(root, followlinks=False,
                                            onerror=lambda e: errors.append(str(e))):
-            dirs[:] = [d for d in dirs if d not in (".cache", ".git") and not linked(Path(current) / d)]
+            dirs[:] = [d for d in dirs if d not in (".cache", ".git")
+                       and not d.startswith(".studio-import-") and not linked(Path(current) / d)]
             paths.update((Path(current) / f).absolute() for f in files
                          if f.lower().endswith(".gguf") and not linked(Path(current) / f))
     paths.update(Path(p).absolute() for p in known_files if Path(p).is_file() and not linked(Path(p)))
@@ -206,6 +249,9 @@ def scan_gguf(directories, known_files=()):
                 meta = gguf_metadata(path)
                 row.update(quant=meta["quant"], architecture=meta.get("general.architecture"),
                            model_name=meta.get("general.name"),
+                           context_limit=meta.get(f"{meta.get('general.architecture')}.context_length"),
+                           split_no=meta.get("split.no"), split_count=meta.get("split.count"),
+                           tensor_count=meta["tensor_count"], split_tensors=meta.get("split.tensors.count"),
                            mtp_model_status=meta["mtp_model_status"],
                            mtp_model_evidence=meta["mtp_model_evidence"])
             except (OSError, ValueError) as exc:
@@ -214,6 +260,31 @@ def scan_gguf(directories, known_files=()):
         except OSError as exc:
             errors.append(str(exc))
     return rows, errors
+
+
+_SHARD = re.compile(r"(.+)-(\d{5})-of-(\d{5})\.gguf", re.IGNORECASE)
+
+
+def gguf_parts(path):
+    """Return llama.cpp's ordered shard paths, including missing members."""
+    path = Path(path)
+    match = _SHARD.fullmatch(path.name)
+    if not match:
+        return [path]
+    prefix, index, count = match.groups()
+    if not 1 <= int(index) <= int(count) <= 1024:
+        raise ValueError(f"Некорректная нумерация частей GGUF: {path.name}")
+    return [path.with_name(f"{prefix}-{part:05d}-of-{count}{path.suffix}")
+            for part in range(1, int(count) + 1)]
+
+
+def gguf_stamp(paths):
+    stamps = []
+    for path in map(Path, paths):
+        if linked(path) or not path.is_file():
+            raise RuntimeError(f"Файл комплекта недоступен: {path}")
+        stamps.append(list(fingerprint(path)))
+    return stamps[0] if len(stamps) == 1 else stamps
 
 
 def validate_gguf(row, directories, known_files=()):

@@ -12,24 +12,205 @@ Item {
     property int planIndex: 0
     property var planSelection: ({})
     property string resultId: ""
+    property string preferredResultId: ""
+    readonly property var activeJob: bridge.research || ({})
+    property double jobStartedAt: 0
+    property double clockNow: 0
+    function durationLabel(seconds) {
+        let value = Math.max(0, Math.round(seconds))
+        return value >= 60 ? Math.floor(value / 60) + " мин " + (value % 60) + " с" : value + " с"
+    }
+    function estimateRange(estimate, ageSeconds = 0) {
+        const upper = estimate.estimate_max_seconds
+        if (!(upper > 0)) return ""
+        const high = Math.ceil((upper - ageSeconds) / 60)
+        const low = Math.max(0, Math.round(((estimate.estimate_min_seconds || 0) - ageSeconds) / 60))
+        if (high === 1) return "до минуты"
+        if (low === 0) return "до " + high + " мин"
+        return "около " + (low === high ? high : low + "–" + high) + " мин"
+    }
+    Timer { interval: 1000; repeat: true; running: page.running; onTriggered: page.clockNow = Date.now() }
+    readonly property string activeJobId: String(activeJob.job_id || activeJob.id || "")
+    readonly property bool adaptive: draft.mode === "adaptive"
+    readonly property var selectedJob: (bridge.experimentJobs || []).find(job => job.id === bridge.experimentScope) || ({})
+    readonly property var selectedJobPlan: selectedJob.plan || ({})
+    readonly property bool openCodeResult: selectedJobPlan.mode === "adaptive" && selectedJobPlan.goal === "opencode"
+    readonly property bool interactiveOpenCode: selectedJob.selection_policy === "opencode_interactive_v2"
+    property bool resultDetails: false
+    onWinnerIdChanged: {
+        page.resultDetails = false
+        if (view === "results" && winnerId) {
+            preferredResultId = winnerId
+            resultId = winnerId
+            Qt.callLater(page.syncResultSelection)
+        }
+    }
+    readonly property string winnerId: val(selectedJob, "winner_result_id", "")
+    readonly property var adaptiveWinner: results.find(row => row.id === winnerId) || ({})
+    readonly property var currentWindowCandidate: selectedJob.current_window_candidate || ({})
     property string planFilter: "all"
     readonly property var draft: bridge.researchDraft || ({})
     readonly property var preview: bridge.researchPreview || ({status:"empty", rows:[]})
     readonly property var planRows: preview.rows || []
-    readonly property var results: bridge.experimentResults || []
+    readonly property var results: {
+        const saved = bridge.experimentResults || []
+        if (!running || !activeJobId || bridge.experimentScope !== activeJobId) return saved
+        return (activeJob.results || []).filter(row => !saved.some(item => item.id === row.id)).concat(saved)
+    }
     readonly property bool ready: val(preview,"status","") === "ready"
     readonly property bool allKnown: ready && Number(val(preview,"checks_total",0)) === 0 && Number(val(preview,"total",0)) > 0
     readonly property bool running: ["running","starting","cancelling"].indexOf(val(bridge.research,"status","")) >= 0
     function val(o,k,d) { let x=o && o[k]; return x===undefined || x===null || x==="" ? d : x }
     function arr(o,k) { let x=val(o,k,[]); return x && typeof x.length==="number" ? Array.prototype.slice.call(x) : [] }
     function context(n) { let x=Number(n); return Number.isFinite(x) && x>=1024 ? (x%1024===0 ? x/1024 : Math.round(x/1024))+"K" : String(n || "—") }
+    function contextChoices() {
+        const limit = Number(val(draft, "model_context_limit", 0))
+        const values = [4096, 8192, 16384, 32768, 65536, 98304, 131072]
+            .filter(value => !limit || value <= limit)
+        if (limit && values.indexOf(limit) < 0) values.push(limit)
+        return values.map(value => ({text: context(value), value: value}))
+    }
     function kv(k) { return ({f16:"F16",q8_0:"Q8",q4_0:"Q4"})[String(k).toLowerCase()] || String(k || "—").toUpperCase() }
     function mtp(n) { return Number(n)===0 ? "Выкл." : "Draft "+n }
     function planMtp(r) { return val(r,"mtp",false) ? mtp(val(r,"draft",1)) : mtp(0) }
     function fmt(n,p) { let x=Number(n); return n===undefined || n===null || n==="" || !Number.isFinite(x) ? "—" : x.toLocaleString(Qt.locale("ru_RU"),"f",p===undefined ? 1 : p) }
+    function displayDate(value) {
+        let date = new Date(value)
+        return Number.isFinite(date.getTime()) ? Qt.formatDateTime(date, "dd.MM.yyyy hh:mm") : value
+    }
     function longVerified(r) { let x=val(r,"long_context",{}); return x && x.validated===true }
-    function studyId() { let jobs=val(bridge,"experimentJobs",[]); return val(bridge.research,"id",jobs.length ? val(jobs[0],"id","") : "") }
-    function currentJob() { let jobs=val(bridge,"experimentJobs",[]), id=studyId(); for (let j of jobs) if (val(j,"id","")===id) return j; return ({}) }
+    function tokenCount(value) {
+        return typeof value === "number" && Number.isFinite(value)
+            ? value.toLocaleString(Qt.locale("ru_RU"), "f", 0) + " токенов" : ""
+    }
+    function savedProfile(cfg, row) {
+        const window = tokenCount(val(cfg, "context", row.context))
+        const runtime = val(cfg, "runtime_name", cfg.backend === "ollama" ? "Ollama" : cfg.backend === "llama.cpp" ? "llama.cpp" : "")
+        const execution = [runtime, cfg.managed === true ? "под управлением студии"
+            : cfg.managed === false ? "внешний сервер" : ""].filter(Boolean).join(" · ")
+        const first = []
+        if (window) first.push("Окно " + window)
+        if (cfg.managed === true && cfg.kv_type) first.push("Память KV " + kv(cfg.kv_type))
+        if (cfg.managed === true && typeof cfg.mtp === "boolean")
+            first.push(cfg.mtp ? "MTP вкл." + (cfg.draft > 0 ? ", Draft " + cfg.draft : "") : "MTP выкл.")
+        const second = []
+        if ((cfg.managed === true || cfg.backend === "ollama") && cfg.reasoning) {
+            const mode = ({auto: "авто", off: "выкл.", on: "вкл."})[cfg.reasoning] || cfg.reasoning
+            second.push("Рассуждение " + mode + (cfg.reasoning_budget > 0 ? ", бюджет " + tokenCount(cfg.reasoning_budget) : ""))
+        }
+        if (cfg.managed === true && ("mmproj" in cfg)) second.push("Изображения " + (cfg.mmproj ? "вкл." : "выкл."))
+        if (cfg.managed === true && typeof cfg.gpu_layers === "number")
+            second.push(cfg.gpu_layers === 99 ? "Слои GPU: авто" : cfg.gpu_layers === 0 ? "Слои GPU: 0 (CPU)" : "Слои GPU: " + cfg.gpu_layers)
+        if (row.requested_expert_cache_mib > 0) second.push("Кэш экспертов " + fmt(row.requested_expert_cache_mib / 1024, 2) + " ГиБ")
+        return [first.join(" · "), second.join(" · "), execution].filter(Boolean).join("\n")
+    }
+    function longInputText(proof, tested, fallback, accepted) {
+        const parts = []
+        const fullCount = tokenCount(val(proof, "accepted_tokens", accepted))
+        const observed = tokenCount(val(proof, "reported_prompt_tokens", null))
+        if (proof.validated === true) parts.push(fullCount ? "Длинный вход подтверждён: " + fullCount : "Длинный вход подтверждён")
+        else if (proof.input_verified === true) parts.push(fullCount ? "Ввод принят полностью: " + fullCount : "Ввод принят полностью")
+        else if (proof.input_verified === false) parts.push(observed ? "Полнота ввода не подтверждена. Среда сообщила: " + observed : "Полнота ввода не подтверждена")
+        if (typeof proof.facts_found === "number" && typeof proof.facts_required === "number" && proof.facts_required > 0)
+            parts.push("Найдено контрольных фактов: " + proof.facts_found + "/" + proof.facts_required)
+        if (proof.validated === false) parts.push("Проверка длинного входа не пройдена")
+        if (parts.length) return parts.join(" · ")
+        const exercised = tokenCount(tested)
+        return [exercised ? "В рабочей задаче обработано до " + exercised : "", fallback || "Длинный вход не проверен"]
+            .filter(Boolean).join(". ")
+    }
+    function chosenProof() {
+        const proof = selectedJob.long_input_attempt || adaptiveWinner.long_context || ({})
+        return selectedJob.winner_long_context_verified && proof.validated === undefined
+            ? Object.assign({}, proof, {validated: true}) : proof
+    }
+    function comparisonText() {
+        return arr(selectedJob, "context_comparison").filter(row => row.context > 0 && typeof row.seconds === "number")
+            .map(row => context(row.context) + " (" + tokenCount(row.context) + ") — " + fmt(row.seconds, 2) + " с").join("  ·  ")
+    }
+    function profileHeadline(cfg, row) {
+        const window = val(cfg, "context", row.context)
+        return [window ? "Окно " + context(window) : "", cfg.managed && cfg.kv_type ? "KV " + kv(cfg.kv_type) : "",
+            cfg.managed && typeof cfg.mtp === "boolean" ? (cfg.mtp ? "MTP · " + planMtp(cfg) : "MTP выкл.") : ""]
+            .filter(Boolean).join("  ·  ")
+    }
+    function searchOutcome() {
+        const job = selectedJob
+        const original = val(job, "reason", "")
+        const reason = original.split(/(?<=\.)\s+/).filter(part =>
+            !(job.winner_long_context_verified && /^Подтверждён полезный ввод [\d ]+ токенов\.?$/.test(part))
+            && !(job.largest_observed_context && /^Наибольшее выделенное окно [\d ]+ токенов\.?$/.test(part))
+        ).join(" ")
+        const limit = tokenCount(selectedJobPlan.resolved_max_context)
+        return [reason, limit && !original.startsWith("Предел") ? "Предел подбора: " + limit : ""]
+            .filter(Boolean).join("\n")
+    }
+
+    component ResultMetric: ColumnLayout {
+        required property string label
+        required property string value
+        property color valueColor: Theme.text
+        property string explanation: ""
+        id: metricBlock
+        Layout.fillWidth: true
+        Layout.minimumWidth: 0
+        Layout.alignment: Qt.AlignTop
+        spacing: 3
+        Text {
+            text: metricBlock.label; color: Theme.muted; font.pixelSize: 12
+            Accessible.description: metricBlock.explanation
+            Layout.fillWidth: true; wrapMode: Text.WordWrap
+            HoverHandler { id: metricHelpHover }
+            ToolTip.visible: metricHelpHover.hovered && !!metricBlock.explanation
+            ToolTip.delay: 450
+            ToolTip.text: metricBlock.explanation
+        }
+        Text {
+            text: metricBlock.value; color: metricBlock.valueColor; font.pixelSize: 17; font.bold: true
+            Layout.fillWidth: true; wrapMode: Text.WordWrap
+        }
+    }
+
+    component ResultDetail: Text {
+        visible: !!text
+        color: Theme.muted
+        font.pixelSize: 13
+        Layout.fillWidth: true
+        wrapMode: Text.WordWrap
+    }
+
+    component GpuMemorySummary: ColumnLayout {
+        id: memory
+        required property var row
+        required property var ui
+        visible: row.vram_gb != null || row.model_vram_gb != null
+        Layout.fillWidth: true
+        spacing: 4
+
+        Text {
+            visible: memory.row.vram_gb != null
+            text: "Пиковая занятость GPU-памяти · " + memory.ui.metric(memory.row.vram_gb, " ГиБ")
+                + (memory.row.device_total_gib > 0 ? " из " + memory.ui.metric(memory.row.device_total_gib, " ГиБ") : "")
+            Accessible.description: "Занятость памяти всего GPU по замеру NVIDIA."
+            color: Theme.muted; Layout.fillWidth: true; wrapMode: Text.WordWrap
+        }
+        RowLayout {
+            visible: memory.row.model_vram_gb != null
+            Layout.fillWidth: true; spacing: 4
+            Text {
+                text: (memory.row.tensor_vram_only ? "Веса на GPU" : "Память модели на GPU")
+                    + " · " + memory.ui.metric(memory.row.model_vram_gb, " ГиБ")
+                color: Theme.muted; Layout.fillWidth: true; wrapMode: Text.WordWrap
+            }
+            ParameterHelp {
+                visible: memory.row.tensor_vram_only === true
+                title: "Веса на GPU"
+                explanation: "Это объём весов модели на GPU. Кэш экспертов, память контекста, вычислительные буферы и изображения учитываются отдельно."
+            }
+        }
+    }
+    function studyId() { let jobs=val(bridge,"experimentJobs",[]); let active=activeJobId; return jobs.some(job => job.id === active) ? active : jobs.length ? jobs[0].id : "" }
+    function currentJob() { return selectedJob }
     function selectedReport() { let id=val(selectedResult(),"id",""); if (id) bridge.selectResult(id); bridge.copyExperimentReport("selected") }
     function selectedExport() { let id=val(selectedResult(),"id",""); if (id) bridge.selectResult(id); bridge.exportExperimentReport("selected") }
     function reasoningIndex() { let c=val(draft,"config",{}), mode=val(c,"reasoning","auto"), budget=Number(val(c,"reasoning_budget",0)); return mode==="off" ? 0 : mode==="auto" ? 4 : budget===2048 ? 1 : budget===4096 ? 2 : budget===8192 ? 3 : 5 }
@@ -37,30 +218,124 @@ Item {
     function statusLabel(s) { return s==="history" ? "Из истории" : s==="measure" ? "Проверить" : s==="unavailable" ? "Недоступно" : "Не выбрано" }
     function stateColor(s) { return s==="history" ? Theme.green : s==="measure" ? "#a97cff" : Theme.faint }
     function selectedPlan() { return val(planSelection,"key","") ? planSelection : planRows.length ? planRows[Math.min(planIndex,planRows.length-1)] : ({}) }
-    function selectedResult() { for (let r of results) if (String(val(r,"id",""))===resultId) return r; return results.length ? results[0] : ({}) }
-    function showResults() { view="results"; if (results.length) { resultId=String(val(results[0],"id","")); bridge.selectResult(resultId) } }
+    function selectedResult() {
+        const id = preferredResultId || (resultId && results.some(row => row.id === resultId) ? resultId : winnerId)
+        return results.find(row => row.id === id) || results[0] || ({})
+    }
+    function openResearch(modelId, mode) {
+        if (modelId && modelId !== draft.model_id) bridge.selectResearchModel(modelId)
+        else bridge.ensureResearchDraft()
+        if (mode === "adaptive" && modelId === val(bridge.selectedModel, "id", ""))
+            bridge.setResearchOption("use_launch_config", true)
+        if (mode) bridge.setResearchOption("mode", mode)
+        view = "builder"
+    }
+    function showActiveResults() {
+        const id = activeJobId
+        const modelId = val(activeJob, "model_id",
+            val(val(val(activeJob,"plan",{}),"base_config",{}),"model_id",
+            val(val(activeJob,"config",{}),"model_id","")))
+        if (modelId && modelId !== bridge.historyModelId) bridge.selectHistoryModel(modelId)
+        if (id) bridge.setExperimentScope(id)
+        showResults(val(activeJob,"winner_result_id",""))
+    }
+    function showFinishedResults() {
+        if (view === "progress" && !running && !bridge.busy) showActiveResults()
+    }
+    function showResults(preferredId) {
+        preferredResultId = preferredId || ""
+        resultId = preferredResultId || winnerId || (results.some(row => row.id === resultId) ? resultId : String(val(results[0],"id","")))
+        view = "results"
+        Qt.callLater(page.syncResultSelection)
+    }
+    readonly property var verdict: bridge.experimentVerdict || ({})
+    function conclusion() {
+        if (selectedJobPlan.mode === "adaptive") {
+            if (!adaptiveWinner.id) return val(selectedJob, "reason", "Для выбранной цели ещё нет подтверждённого варианта.")
+            const cfg = adaptiveWinner.config || ({})
+            return "Для " + (selectedJobPlan.goal === "opencode" ? "OpenCode" : selectedJobPlan.goal === "documents" ? "документов" : "чата")
+                + " выбран контекст " + context(val(cfg,"context",adaptiveWinner.context)) + " · " + kv(cfg.kv_type) + " · MTP " + planMtp(cfg)
+                + (selectedJob.winner_reason ? ". " + selectedJob.winner_reason : ".")
+        }
+        let winner = page.verdict.speed
+        if (winner && winner.comparable_count > 1)
+            return "Наибольшая измеренная скорость генерации: " + page.context(winner.context) + " · "
+                    + page.kv(winner.kv_type) + " · MTP " + page.planMtp(winner)
+                    + " · " + host.metric(winner.decode_tps, " ток/с") + " при генерации."
+        if (winner) return "Есть один сопоставимый замер. Для вывода о лучшей конфигурации нужен ещё один вариант."
+        return "Замеры показывают скорость каждой конфигурации. Для сравнения нужны сопоставимые сценарии."
+    }
+    function timingConclusion(row) {
+        let input = row.prefill_seconds, output = row.decode_seconds
+        if (!(input > 0) || !(output > 0)) return ""
+        let share = Math.round(100 * input / (input + output))
+        return "Обработка входа заняла " + share + "% времени вычислений."
+    }
     function start() { if (!ready) return; bridge.startExperiment() }
     Component.onCompleted: { bridge.ensureResearchDraft(); if (running) view="progress" }
     onPreviewChanged: planSelection=({})
     onResultsChanged: {
-        if (results.length && !results.some(function(r) { return String(r.id)===page.resultId })) {
-            resultId=String(results[0].id)
-            bridge.selectResult(resultId)
+        if (results.length) {
+            if (preferredResultId && results.some(row => row.id === page.preferredResultId))
+                resultId = preferredResultId
+            else if (!results.some(row => row.id === page.resultId))
+                resultId = String(results[0].id)
+            Qt.callLater(page.syncResultSelection)
         }
     }
-    onVisibleChanged: if (visible) bridge.ensureResearchDraft()
-    onRunningChanged: if (running) view="progress"
-    Connections { target: bridge; function onChanged() { if (page.view==="progress" && !bridge.busy && page.val(bridge.research,"status","")!=="") page.showResults() } }
+    function syncResultSelection() {
+        if (page.view === "results" && page.resultId !== page.val(bridge.selectedResult,"id","")
+                && page.results.some(row => row.id === page.resultId))
+            bridge.selectResult(page.resultId)
+    }
+    onVisibleChanged: if (visible && view !== "results") bridge.ensureResearchDraft()
+    onViewChanged: {
+        if (view === "builder") {
+            bridge.ensureResearchDraft()
+            if (draft.model_id && draft.model_id !== bridge.historyModelId) bridge.selectHistoryModel(draft.model_id)
+        }
+    }
+    onRunningChanged: if (running) {
+        jobStartedAt = Date.now(); clockNow = jobStartedAt
+        view = "progress"
+    }
+    Connections {
+        target: page.bridge
+        function onChanged() {
+            if (page.view === "progress" && !page.bridge.busy && !page.running && page.activeJobId)
+                Qt.callLater(page.showFinishedResults)
+        }
+    }
 
-    ScrollView { anchors.fill: parent; clip: true; ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
-        ColumnLayout { x: Theme.pagePadding; width: Math.max(780,page.width-2*Theme.pagePadding); spacing: 12
+    ScrollView {
+        id: viewport
+        anchors.fill: parent
+        clip: true
+        ScrollBar.horizontal.policy: ScrollBar.AsNeeded
+        contentWidth: body.width + 2 * Theme.pagePadding
+        ColumnLayout {
+            id: body
+            x: Theme.pagePadding
+            width: Math.max(page.view === "progress" || page.view === "results" || (page.view === "builder" && page.adaptive) ? 505 : 780,
+                            page.width - 2 * Theme.pagePadding - 12)
+            spacing: 12
             Item { Layout.preferredHeight: 3 }
             StudioButton { visible: page.view==="plan"; text: "К параметрам"; iconName: "arrow-left"; subtle: true; onClicked: page.view="builder" }
             ColumnLayout { spacing: 2
-                Text { text: page.view==="plan" ? "План исследования" : page.view==="results" ? "Результаты исследования" : page.view==="progress" ? "Исследование выполняется" : "Исследование"; color: Theme.text; font.pixelSize: 28; font.bold: true }
-                Text { text: page.view==="results" ? "Сравните конфигурации и выберите подходящую для запуска." : page.view==="plan" ? "Проверьте все сочетания и источники результатов." : page.view==="progress" ? "Готовые замеры сохраняются автоматически." : "Выберите, что сравнить. Готовые результаты используем повторно."; color: Theme.muted; font.pixelSize: 13 }
+                Text { text: page.view==="plan" ? "План измерений" : page.view==="results" ? "Результаты" : page.view==="progress" ? "Текущий тест" : "Подбор настроек"; color: Theme.text; font.pixelSize: 28; font.bold: true }
+                Text {
+                    text: page.view==="results" ? "Сравните конфигурации и выберите подходящую для запуска."
+                        : page.view==="plan" ? "Проверьте сочетания и источники результатов."
+                        : page.view==="progress" ? "Готовые замеры сохраняются автоматически."
+                        : "Подберите параметры под задачу или сравните свои варианты."
+                    color: Theme.muted; font.pixelSize: 13; Layout.fillWidth: true; wrapMode: Text.WordWrap
+                }
             }
-            RowLayout { visible: page.view==="builder" || page.view==="results"; Layout.fillWidth: true; spacing: 12
+            QuickBenchmark {
+                bridge: page.bridge; host: page.host; Layout.fillWidth: true
+                visible: !!test.status && (active || page.view !== "results" || page.resultId !== result.id)
+            }
+            RowLayout { Layout.fillWidth: true; spacing: 12
                 Button { id: builderTab; objectName: "newExperimentTab"; text: "Новое исследование"; Layout.preferredWidth: 164; Layout.preferredHeight: 36; onClicked: page.view="builder"
                     contentItem: Text { text: builderTab.text; color: page.view==="builder" ? Theme.text : Theme.muted; font.pixelSize: 14; font.bold: page.view==="builder"; horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter }
                     background: Item { Rectangle { anchors.left: parent.left; anchors.right: parent.right; anchors.bottom: parent.bottom; height: 3; color: "#8e63ff"; visible: page.view==="builder" } }
@@ -69,28 +344,38 @@ Item {
                     contentItem: Text { text: resultsTab.text; color: page.view==="results" ? Theme.text : Theme.muted; font.pixelSize: 14; font.bold: page.view==="results"; horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter }
                     background: Item { Rectangle { anchors.left: parent.left; anchors.right: parent.right; anchors.bottom: parent.bottom; height: 3; color: "#8e63ff"; visible: page.view==="results" } }
                 }
+                StudioButton { visible: page.running; text: "Текущий прогресс"; primary: page.view==="progress"; onClicked: page.view="progress" }
                 Item { Layout.fillWidth: true }
                 StudioButton { visible: page.view==="results" || page.running; text: "Задания"; iconName: "database"; onClicked: jobsDialog.open() }
             }
-            StudioCard { Layout.fillWidth: true; Layout.preferredHeight: 62
+            StudioCard { visible: page.view!=="progress" && page.view!=="results"; Layout.fillWidth: true; Layout.preferredHeight: 62
                 RowLayout { anchors.fill: parent; anchors.margins: 11; spacing: 12
-                    SearchSelect { Layout.preferredWidth: 205; entries: (bridge.models || []).filter(function(e) { return e.available && e.testable!==false }); selectedId: String(page.val(page.draft,"model_id","")); placeholder: "Выберите модель"; iconName: "cube"; onSelected: (id) => bridge.selectResearchModel(id) }
-                    Rectangle { Layout.preferredWidth: 1; Layout.fillHeight: true; color: Theme.border }
-                    ColumnLayout { Layout.fillWidth: true; spacing: 2
+                    SearchSelect { Layout.preferredWidth: page.adaptive && page.view === "builder" ? 178 : 205; entries: (bridge.models || []).filter(model => model.available && model.testable !== false)
+                        selectedId: String(page.val(page.draft,"model_id",""))
+                        placeholder: "Выберите модель"; iconName: "cube"
+                        onSelected: id => bridge.selectResearchModel(id) }
+                    Rectangle { visible: page.view !== "results"; Layout.preferredWidth: 1; Layout.fillHeight: true; color: Theme.border }
+                    ColumnLayout { visible: page.view !== "results"; Layout.fillWidth: true; Layout.minimumWidth: 0; spacing: 2
                         Text { text: "Общие условия:  "+page.val(page.val(page.draft,"config",{}),"runtime_name","Auto")+"  •  Рассуждение: "+page.val(page.val(page.draft,"config",{}),"reasoning","auto")+"  •  Изображения: "+(page.val(page.val(page.draft,"config",{}),"mmproj","") ? "вкл." : "выкл.")+"  •  GPU: "+(Number(page.val(page.val(page.draft,"config",{}),"gpu_layers",99))===99 ? "Auto" : page.val(page.val(page.draft,"config",{}),"gpu_layers",0)); color: Theme.text; font.pixelSize: 12; elide: Text.ElideRight; Layout.fillWidth: true }
                         Text { text: "Условия одинаковы для всех вариантов."; color: Theme.faint; font.pixelSize: 11 }
                     }
-                    StudioButton { text: "Изменить"; iconName: "settings"; subtle: true; onClicked: conditionsDialog.open() }
+                    StudioButton { visible: page.view !== "results"; text: "Условия"; iconName: "settings"; subtle: true; onClicked: conditionsDialog.open() }
                 }
             }
-            RowLayout { visible: page.view==="builder"; Layout.fillWidth: true; spacing: 12
+            RowLayout {
+                visible: page.view === "builder"
+                StudioButton { text: "Автоподбор"; primary: page.adaptive; onClicked: bridge.setResearchOption("mode", "adaptive") }
+                StudioButton { text: "Ручной режим"; primary: !page.adaptive; onClicked: bridge.setResearchOption("mode", "manual") }
+            }
+            AdaptiveResearch { page: page; visible: page.view==="builder" && page.adaptive }
+            RowLayout { visible: page.view==="builder" && !page.adaptive; Layout.fillWidth: true; spacing: 12
                 StudioCard { Layout.fillWidth: true; Layout.preferredWidth: 650; Layout.preferredHeight: Math.max(498,builderContent.implicitHeight+30)
                     ColumnLayout { id: builderContent; anchors.fill: parent; anchors.margins: 15; spacing: 7
                         Text { text: "Конструктор эксперимента"; color: Theme.text; font.pixelSize: 20; font.bold: true }
                         Text { text: "Что сравнить"; color: Theme.text; font.pixelSize: 15; font.bold: true }
                         ColumnLayout { Layout.fillWidth: true; spacing: 0
                             Repeater { model: [
-                                {key:"contexts",label:"Контекст",choices:[{text:"32K",value:32768},{text:"64K",value:65536},{text:"96K",value:98304},{text:"128K",value:131072}]},
+                                {key:"contexts",label:"Контекст",choices:page.contextChoices()},
                                 {key:"kv_types",label:"Память контекста",choices:[{text:"F16",value:"f16"},{text:"Q8",value:"q8_0"},{text:"Q4",value:"q4_0"}]},
                                 {key:"mtp_variants",label:"Ускорение MTP",choices:[{text:"Выкл.",value:0},{text:"Draft 1",value:1},{text:"Draft 2",value:2},{text:"Draft 4",value:4}]}
                             ]
@@ -121,7 +406,7 @@ Item {
                                                 }
                                             }
                                             RowLayout { Layout.fillWidth: true; visible: optionRow.modelData.key!=="kv_types"
-                                                TextField { id: customValue; Layout.fillWidth: true; placeholderText: optionRow.modelData.key==="contexts" ? "Токены" : "Draft 1–32"; validator: IntValidator { bottom: 1; top: optionRow.modelData.key==="contexts" ? 2097152 : 32 } }
+                                                TextField { id: customValue; Layout.fillWidth: true; placeholderText: optionRow.modelData.key==="contexts" ? "Токены" : "Draft 1–32"; validator: IntValidator { bottom: 1; top: optionRow.modelData.key==="contexts" ? Number(page.val(page.draft,"model_context_limit",2097152)) : 32 } }
                                                 StudioButton { text: "+"; buttonHeight: 28; enabled: customValue.acceptableInput && (optionRow.modelData.key==="contexts" || page.arr(page.draft,"capabilities").indexOf("mtp")>=0); onClicked: { let a=optionRow.selected.slice(); let n=Number(customValue.text); if (a.indexOf(n)<0) { a.push(n); a.sort(function(x,y){return x-y}); page.bridge.setResearchOption(optionRow.modelData.key,a) } customValue.text="" } }
                                             }
                                             Text { visible: optionRow.modelData.key==="mtp_variants" && page.arr(page.draft,"capabilities").indexOf("mtp")<0; text: page.val(page.draft,"mtp_reason","MTP недоступен для модели."); color: Theme.muted; font.pixelSize: 11; wrapMode: Text.WordWrap; Layout.fillWidth: true }
@@ -220,33 +505,381 @@ Item {
                     }
                 }
             }
-            StudioCard { visible: page.view==="progress"; Layout.fillWidth: true; Layout.preferredHeight: 270
-                ColumnLayout { anchors.fill: parent; anchors.margins: 20; spacing: 13
-                    Text { text: "Проверяем выбранные конфигурации"; color: Theme.text; font.pixelSize: 20; font.bold: true }
-                    Text { text: page.val(bridge.research,"phase","Подготовка")+"  •  "+page.val(bridge.research,"completed",0)+" из "+page.val(bridge.research,"total",0); color: Theme.muted; font.pixelSize: 14 }
-                    Text { property var cfg: page.val(bridge.research,"config",{}); text: page.context(cfg.context)+"  •  "+page.kv(cfg.kv_type)+"  •  "+page.mtp(cfg.mtp ? cfg.draft : 0); visible: !!cfg.context; color: Theme.text; font.pixelSize: 14 }
-                    Text { text: page.val(bridge.research,"context",0) ? "Сейчас: контекст "+page.context(page.val(bridge.research,"context",0))+"  •  "+page.kv(page.val(page.val(bridge.research,"config",{}),"kv_type",""))+"  •  "+page.planMtp(page.val(bridge.research,"config",{})) : "Ожидаем первую конфигурацию"; color: Theme.text; font.pixelSize: 12 }
-                    ProgressBar { Layout.fillWidth: true; from: 0; to: 1; value: Math.max(0,Math.min(1,Number(page.val(bridge.research,"progress",0)))) }
+            StudioCard { visible: page.view==="progress"; Layout.fillWidth: true; Layout.preferredHeight: progressContent.implicitHeight + 40
+                ColumnLayout { id: progressContent; width: parent.width - 40; x: 20; y: 20; spacing: 10
+                    Text { text: page.activeJob.stage ? ({
+                        baseline: "Базовый замер", moe_cache: "Сравнение кэша экспертов на GPU",
+                        acceleration: "Проверка ускорения", kv: "Сравнение памяти контекста",
+                        context: "Поиск рабочего контекста", placement: "Проверка размещения слоёв",
+                        confirmation: "Повторная проверка финалиста", long_input: "Проверка длинного ввода",
+                        restoring: "Восстанавливаем исходную сессию"
+                    })[page.activeJob.stage] || "Проверяем конфигурацию" : "Проверяем конфигурацию"; color: Theme.text; font.pixelSize: 20; font.bold: true }
+                    Text {
+                        text: page.val(page.activeJob,"reason",page.val(page.activeJob,"phase","Подготовка"))
+                        color: Theme.muted; font.pixelSize: 14; Layout.fillWidth: true; wrapMode: Text.WordWrap
+                    }
+                    Text {
+                        property var cfg: page.val(bridge.research,"config",{})
+                        visible: !!cfg.context
+                        text: "Запрашиваемое окно " + page.context(cfg.context) + " · " + page.kv(cfg.kv_type) + " · MTP " + page.planMtp(cfg)
+                        color: Theme.text; font.pixelSize: 14
+                    }
+                    Text {
+                        visible: page.activeJob.stage === "long_input" && page.activeJob.target_input_tokens > 0
+                        text: "Целевой объём истории в этом замере: " + page.tokenCount(page.activeJob.target_input_tokens)
+                        color: Theme.text; Layout.fillWidth: true; wrapMode: Text.WordWrap
+                    }
+                    Text {
+                        readonly property real age: Math.max(0, page.clockNow / 1000 - (page.activeJob.estimate_at || page.clockNow / 1000))
+                        visible: page.activeJob.scope === "adaptive"
+                        text: "Прошло " + page.durationLabel((page.clockNow - page.jobStartedAt) / 1000)
+                            + (page.activeJob.stage === "restoring" ? "" : page.activeJob.estimate_max_seconds > age
+                               ? "  ·  Осталось " + page.estimateRange(page.activeJob, age) : "  ·  Уточним время после текущего шага")
+                            + (page.activeJob.budget_seconds ? "  ·  Лимит задания " + page.durationLabel(page.activeJob.budget_seconds) : "")
+                        color: Theme.text; font.pixelSize: 13; Layout.fillWidth: true; wrapMode: Text.Wrap
+                    }
+                    Text {
+                        text: "Завершённых замеров: " + page.arr(page.activeJob,"results").length
+                            + (page.activeJob.total && page.activeJob.scope !== "adaptive" ? " · максимум проверок: " + page.activeJob.total : "")
+                        color: Theme.muted
+                    }
+                    Text { visible: !!bridge.research.detail; text: bridge.research.detail || ""; color: Theme.text; font.pixelSize: 13 }
+                    ProgressBar { Layout.fillWidth: true; indeterminate: !page.activeJob.total || page.activeJob.scope === "adaptive"; from: 0; to: 1; value: Math.max(0,Math.min(1,Number(page.val(bridge.research,"progress",0)))) }
                     Text { text: "Завершённые замеры сохраняются автоматически. Остановленное задание можно продолжить из списка заданий."; color: Theme.muted; font.pixelSize: 13; wrapMode: Text.WordWrap; Layout.fillWidth: true }
-                    RowLayout { StudioButton { text: "Результаты"; iconName: "chart-bar"; onClicked: page.showResults() } StudioButton { text: "Задания"; iconName: "database"; onClicked: jobsDialog.open() } Item { Layout.fillWidth: true } StudioButton { text: "Остановить"; danger: true; iconName: "x"; onClicked: stopDialog.open() } }
+                    RowLayout { StudioButton { text: "Промежуточные результаты"; iconName: "chart-bar"; enabled: page.arr(page.activeJob,"results").length > 0; onClicked: page.showActiveResults() } StudioButton { text: "Задания"; iconName: "database"; onClicked: jobsDialog.open() } Item { Layout.fillWidth: true } StudioButton { text: "Остановить"; danger: true; iconName: "x"; onClicked: stopDialog.open() } }
                 }
             }
             ColumnLayout { visible: page.view==="results"; Layout.fillWidth: true; spacing: 10
-                StudioCard { Layout.fillWidth: true; Layout.preferredHeight: 52
-                    RowLayout { anchors.fill: parent; anchors.margins: 8; spacing: 12
-                        RadioButton { text: "Это исследование"; checked: page.val(bridge,"experimentScope","model")!=="model"; enabled: !!page.studyId(); onClicked: bridge.setExperimentScope(page.studyId()) }
-                        RadioButton { text: "Все результаты модели"; checked: page.val(bridge,"experimentScope","model")==="model"; onClicked: bridge.setExperimentScope("model") }
-                        Item { Layout.fillWidth: true }
-                        Text { text: page.val(page.currentJob(),"errors_count",0)>0 ? page.val(page.currentJob(),"errors_count",0)+" с ошибкой  •  "+page.results.length+" результатов" : page.results.length+" результатов сохранено"; color: page.val(page.currentJob(),"errors_count",0)>0 ? Theme.red : Theme.green; font.pixelSize: 12 }
+                StudioCard {
+                    id: resultScope
+                    Layout.fillWidth: true
+                    implicitHeight: resultFilters.implicitHeight + 16
+                    GridLayout {
+                        id: resultFilters
+                        x: 8; y: 8; width: parent.width - 16
+                        columns: width >= 620 ? 2 : 1
+                        columnSpacing: 12; rowSpacing: 4
+                        SearchSelect {
+                            Layout.preferredWidth: 205
+                            entries: bridge.models || []
+                            selectedId: bridge.historyModelId
+                            placeholder: "Выберите модель"; iconName: "cube"
+                            onSelected: id => bridge.selectHistoryModel(id)
+                        }
+                        RowLayout {
+                            Layout.fillWidth: true; spacing: 9
+                            RadioButton { text: "Это исследование"; checked: page.val(bridge,"experimentScope","model")!=="model"; enabled: !!page.studyId(); onClicked: bridge.setExperimentScope(page.studyId()) }
+                            RadioButton { text: "Все результаты модели"; checked: page.val(bridge,"experimentScope","model")==="model"; onClicked: bridge.setExperimentScope("model") }
+                            Item { Layout.fillWidth: true }
+                            Text {
+                                text: "Замеров: " + page.results.length + (page.val(page.currentJob(),"errors_count",0)>0
+                                    ? " · с ошибкой: " + page.currentJob().errors_count : "")
+                                color: page.val(page.currentJob(),"errors_count",0)>0 ? Theme.red : Theme.muted
+                                font.pixelSize: 12
+                            }
+                        }
                     }
                 }
-                RowLayout { Layout.fillWidth: true; spacing: 9
-                    StudioCard { Layout.fillWidth: true; Layout.preferredHeight: 440
+                ResultDetail {
+                    visible: !page.adaptiveWinner.id && (page.selectedJob.partial === true || (page.selectedJob.summary || {}).partial === true)
+                    text: "Частичный результат. Завершённые замеры сохранены."
+                }
+                StudioCard {
+                    id: currentCandidateCard
+                    readonly property var candidate: page.currentWindowCandidate
+                    visible: !!candidate.id
+                    Layout.fillWidth: true
+                    implicitHeight: currentCandidateBody.implicitHeight + 28
+                    ColumnLayout {
+                        id: currentCandidateBody
+                        x: 16; y: 14; width: parent.width - 32; spacing: 10
+                        Text { text: "Актуальный предварительный профиль OpenCode"; color: Theme.text; font.pixelSize: 19; font.bold: true; Layout.fillWidth: true; wrapMode: Text.WordWrap }
+                        Text { text: page.profileHeadline(currentCandidateCard.candidate.config || ({}), currentCandidateCard.candidate); color: Theme.text; font.pixelSize: 16; font.bold: true }
+                        RowLayout {
+                            Layout.fillWidth: true
+                            ResultMetric { label: "Генерация"; value: host.metric(currentCandidateCard.candidate.decode_tps, " ток/с") }
+                            ResultMetric {
+                                label: "Задача с инструментом"; value: host.metric(currentCandidateCard.candidate.scenario_seconds, " с")
+                                explanation: "Время короткой задачи OpenCode с вызовом инструмента и ответом на его результат."
+                            }
+                        }
+                        ResultDetail { text: "Профиль пересчитан по сохранённым замерам. В прежнем исследовании проверка истории не подтвердила профиль." }
+                        Flow {
+                            Layout.fillWidth: true; spacing: 8
+                            StudioButton {
+                                objectName: "launchCurrentWindowCandidateButton"
+                                text: "Запустить в OpenCode"; primary: true
+                                enabled: !bridge.busy && currentCandidateCard.candidate.status === "completed"
+                                onClicked: bridge.launchResult(currentCandidateCard.candidate.id, "opencode")
+                            }
+                            StudioButton {
+                                objectName: currentCandidateCard.visible ? "adaptiveResultDetailsButton" : ""
+                                text: page.resultDetails ? "Скрыть детали и прежний профиль" : "Детали и прежний профиль"
+                                subtle: true; onClicked: page.resultDetails = !page.resultDetails
+                            }
+                        }
+                        ResultDetail {
+                            visible: page.resultDetails && !!text
+                            text: page.savedProfile(currentCandidateCard.candidate.config || ({}), currentCandidateCard.candidate)
+                        }
+                    }
+                }
+                StudioCard {
+                    id: winnerCard
+                    readonly property var cfg: page.adaptiveWinner.config || ({})
+                    readonly property var proof: page.chosenProof()
+                    readonly property bool verifiedHistory: proof.validated === true
+                    readonly property var verifiedInput: page.val(proof, "accepted_tokens", page.selectedJob.winner_long_context_accepted_tokens)
+                    readonly property int deepInput: page.selectedJob.deep_verified_input || 0
+                    readonly property bool showDeepInput: deepInput > (verifiedHistory ? verifiedInput || 0 : 0)
+                    readonly property bool previous: !!page.currentWindowCandidate.id
+                    visible: !!page.adaptiveWinner.id && (!previous || page.resultDetails)
+                    Layout.fillWidth: true
+                    implicitHeight: choiceBody.implicitHeight + 28
+
+                    ColumnLayout {
+                        id: choiceBody
+                        x: 16; y: 14; width: parent.width - 32; spacing: 11
+                        Text {
+                            text: !page.openCodeResult ? "Подходящий профиль"
+                                : winnerCard.previous ? "Прежний предварительный профиль OpenCode"
+                                : !winnerCard.verifiedHistory ? "Предварительный профиль OpenCode"
+                                : page.interactiveOpenCode ? "Подобранный профиль OpenCode" : "Сохранённый профиль OpenCode"
+                            color: Theme.text; font.pixelSize: 19; font.bold: true
+                            Layout.fillWidth: true; wrapMode: Text.WordWrap
+                        }
+                        Text {
+                            text: page.profileHeadline(winnerCard.cfg, page.adaptiveWinner)
+                            font.pixelSize: 16; font.bold: true; color: Theme.text
+                            Layout.fillWidth: true; wrapMode: Text.WordWrap
+                        }
+                        ResultDetail {
+                            visible: page.openCodeResult && !page.interactiveOpenCode
+                            text: "Замер сохранён по прежней методике."
+                        }
+                        GridLayout {
+                            Layout.fillWidth: true; columnSpacing: 14; rowSpacing: 8
+                            columns: choiceBody.width >= 600 ? 3 : 2
+                            ResultMetric { label: "Генерация"; value: host.metric(page.adaptiveWinner.decode_tps, " ток/с") }
+                            ResultMetric {
+                                label: page.openCodeResult ? "Задача с инструментом" : "Вся задача"
+                                value: host.metric(page.adaptiveWinner.scenario_seconds, " с")
+                                explanation: page.interactiveOpenCode ? "Время короткой задачи OpenCode с вызовом инструмента и ответом на его результат." : ""
+                            }
+                            ResultMetric {
+                                visible: page.openCodeResult || winnerCard.verifiedHistory
+                                label: page.openCodeResult ? "Факты найдены в истории" : "Проверенный вход"
+                                value: winnerCard.showDeepInput ? page.tokenCount(winnerCard.deepInput)
+                                    : winnerCard.verifiedHistory ? page.tokenCount(winnerCard.verifiedInput) || "Подтверждена"
+                                    : "Не подтверждена"
+                                valueColor: winnerCard.verifiedHistory || winnerCard.showDeepInput ? Theme.green : Theme.text
+                                explanation: winnerCard.showDeepInput ? "В длинной сессии с этими настройками модель нашла все три факта на указанной глубине."
+                                    : page.openCodeResult
+                                    ? "Объём истории, при котором профиль извлёк контрольные факты."
+                                        + (winnerCard.proof.facts_required > 0 && typeof winnerCard.proof.facts_found === "number"
+                                            ? " Найдено: " + winnerCard.proof.facts_found + "/" + winnerCard.proof.facts_required + "." : "")
+                                    : ""
+                            }
+                        }
+                        Flow {
+                            Layout.fillWidth: true; spacing: 8
+                            StudioButton {
+                                objectName: "launchAdaptiveWinnerButton"
+                                primary: !winnerCard.previous; subtle: winnerCard.previous
+                                enabled: !bridge.busy && page.adaptiveWinner.status === "completed"
+                                text: winnerCard.previous ? "Запустить прежний профиль"
+                                    : page.openCodeResult ? "Запустить в OpenCode" : "Запустить и открыть чат"
+                                onClicked: bridge.launchResult(page.adaptiveWinner.id, page.openCodeResult ? "opencode" : "chat")
+                            }
+                            StudioButton {
+                                objectName: "openDeepSessionButton"
+                                visible: page.openCodeResult && !winnerCard.previous
+                                    && (page.selectedJob.deep_session_supported === true || !!(page.selectedJob.deep_session || {}).result_id)
+                                text: (page.selectedJob.deep_session || {}).result_id ? "Результат длинной сессии" : "Проверить длинную сессию"
+                                subtle: true
+                                onClicked: deepSessionDialog.show(page.winnerId, page.selectedJob.deep_session, page.selectedJob.deep_session_supported === true)
+                            }
+                            StudioButton {
+                                objectName: winnerCard.previous ? "" : "adaptiveResultDetailsButton"
+                                visible: !winnerCard.previous
+                                text: page.resultDetails ? "Скрыть детали" : "Детали исследования"
+                                subtle: true; onClicked: page.resultDetails = !page.resultDetails
+                            }
+                        }
+                        Rectangle { visible: page.resultDetails; Layout.fillWidth: true; implicitHeight: 1; color: Theme.border }
+                        ColumnLayout {
+                            visible: page.resultDetails
+                            Layout.fillWidth: true; spacing: 6
+                            Text { text: "Настройки и замеры"; color: Theme.text; font.bold: true }
+                            ResultDetail { text: page.savedProfile(winnerCard.cfg, page.adaptiveWinner) }
+                            ResultDetail {
+                                text: [
+                                    page.selectedJob.winner_first_tool_seconds != null ? "До начала вызова инструмента: " + host.metric(page.selectedJob.winner_first_tool_seconds, " с") : "",
+                                    page.selectedJob.winner_first_tool_completed_seconds != null ? "До готового вызова: " + host.metric(page.selectedJob.winner_first_tool_completed_seconds, " с") : "",
+                                    page.selectedJob.winner_followup_seconds != null ? "До начала ответа после инструмента: " + host.metric(page.selectedJob.winner_followup_seconds, " с") : "",
+                                    page.adaptiveWinner.cold_ttft != null ? "Первый токен короткого сценария: " + host.metric(page.adaptiveWinner.cold_ttft, " с") : ""
+                                ].filter(Boolean).join(" · ")
+                            }
+                            GpuMemorySummary { row: page.adaptiveWinner; ui: host }
+                            ResultDetail {
+                                text: [
+                                    page.tokenCount(page.selectedJob.winner_history_target_tokens) ? "Цель проверки истории в автоподборе: " + page.tokenCount(page.selectedJob.winner_history_target_tokens) : "",
+                                    page.tokenCount(page.selectedJob.winner_followup_cached_tokens) ? "Из кэша на следующем шаге: " + page.tokenCount(page.selectedJob.winner_followup_cached_tokens) : ""
+                                ].filter(Boolean).join(" · ")
+                            }
+                            ResultDetail {
+                                text: {
+                                    const proof = winnerCard.proof
+                                    if (winnerCard.verifiedHistory) {
+                                        return proof.facts_required > 0 && typeof proof.facts_found === "number"
+                                            ? "Найдено контрольных фактов: " + proof.facts_found + "/" + proof.facts_required : ""
+                                    }
+                                    return page.longInputText(proof, page.selectedJob.winner_tested_input_tokens,
+                                        page.selectedJob.winner_long_context_reason, winnerCard.verifiedInput)
+                                }
+                            }
+                        }
+                        Text {
+                            visible: page.resultDetails
+                            text: "Почему выбран этот профиль"; color: Theme.text; font.bold: true
+                        }
+                        ResultDetail {
+                            visible: page.resultDetails && page.selectedJob.largest_observed_context > 0
+                            text: "Максимальное окно среди проверенных конфигураций: "
+                                + page.tokenCount(page.selectedJob.largest_observed_context)
+                        }
+                        ResultDetail {
+                            visible: page.resultDetails && !!text
+                            text: page.selectedJob.winner_reason || (page.openCodeResult && !winnerCard.verifiedHistory
+                                ? "Профиль выбран по короткому сценарию." : "")
+                        }
+                        Text {
+                            visible: page.resultDetails && !!text
+                            text: {
+                                const saved = page.val(page.selectedJob, "window_reason", page.val(page.selectedJobPlan, "window_reason", ""))
+                                const source = page.val(page.selectedJob, "window_source", page.val(page.selectedJobPlan, "window_source", ""))
+                                const anchor = page.val(page.selectedJob, "window_anchor_context", page.selectedJobPlan.window_anchor_context)
+                                const start = page.val(page.selectedJob, "window_first_context", page.selectedJobPlan.window_first_context)
+                                if (saved || !start) return saved
+                                return (source === "history" && anchor > 0 ? "Быстрое окно по истории: " + page.context(anchor) + ". " : "")
+                                    + "Стартовое окно плана: " + page.context(start) + "."
+                            }
+                            color: Theme.muted; Layout.fillWidth: true; wrapMode: Text.WordWrap
+                        }
+                        Text {
+                            visible: page.resultDetails && !!text
+                            text: {
+                                const attempt = page.selectedJob.capacity_long_input_attempt || ({})
+                                const window = page.tokenCount(attempt.requested_context)
+                                const reason = page.val(attempt, "reason", page.val(page.selectedJob, "capacity_long_context_reason", ""))
+                                if (!window) return reason
+                                const counters = page.longInputText(attempt, null, reason, null)
+                                return "Отдельная проверка на окне " + window + " — " + counters
+                            }
+                            color: Theme.muted; Layout.fillWidth: true; wrapMode: Text.WordWrap
+                        }
+                        ColumnLayout {
+                            visible: page.interactiveOpenCode && page.resultDetails
+                            Layout.fillWidth: true; spacing: 4
+                            readonly property var pair: page.arr(page.selectedJob, "mtp_control_pair")
+                            id: mtpComparison
+                            Text {
+                                text: "Контрольный замер MTP · " + page.context(winnerCard.cfg.context)
+                                color: Theme.text; font.bold: true; Layout.fillWidth: true; wrapMode: Text.WordWrap
+                            }
+                            Text {
+                                visible: !mtpComparison.pair.length
+                                text: "На выбранном окне парного замера нет."
+                                color: Theme.muted; Layout.fillWidth: true; wrapMode: Text.WordWrap
+                            }
+                            Text {
+                                visible: mtpComparison.pair.length === 2
+                                text: {
+                                    const pair = mtpComparison.pair
+                                    if (pair.length !== 2) return ""
+                                    switch (page.selectedJob.mtp_time_assessment) {
+                                    case "tied":
+                                        return "Длительности сценария сопоставимы. Практический допуск — 2 с или 7,5% от меньшего времени, если это больше."
+                                    case "off_faster":
+                                        return "С выключенным MTP сценарий уложился в меньшее время в обоих парных замерах."
+                                    case "on_faster":
+                                        return "С Draft " + pair[1].draft + " сценарий уложился в меньшее время в обоих парных замерах."
+                                    default:
+                                        return "Преимущество по длительности сценария не подтверждено повторной парой."
+                                    }
+                                }
+                                color: Theme.text; Layout.fillWidth: true; wrapMode: Text.WordWrap
+                            }
+                            Repeater {
+                                model: mtpComparison.pair
+                                delegate: ColumnLayout {
+                                    id: mtpSample
+                                    required property var modelData
+                                    function metrics(sample) {
+                                        return "сценарий " + page.fmt(sample.seconds, 2) + " с"
+                                            + " · генерация " + host.metric(sample.decode_tps, " ток/с")
+                                            + (sample.runs > 0 ? " · прогонов: " + sample.runs : "")
+                                    }
+                                    Layout.fillWidth: true; spacing: 2
+                                    Text {
+                                        text: (mtpSample.modelData.mtp ? "Draft " + mtpSample.modelData.draft : "MTP выкл.")
+                                            + " · " + mtpSample.metrics(mtpSample.modelData)
+                                        color: Theme.muted; Layout.fillWidth: true; wrapMode: Text.WordWrap
+                                    }
+                                    Text {
+                                        visible: !!mtpSample.modelData.confirmation
+                                        text: visible ? "Контрольный повтор · " + mtpSample.metrics(mtpSample.modelData.confirmation) : ""
+                                        color: Theme.muted; Layout.fillWidth: true; wrapMode: Text.WordWrap
+                                    }
+                                }
+                            }
+                        }
+                        ColumnLayout {
+                            visible: page.resultDetails && !!windowTimes.text; Layout.fillWidth: true; spacing: 3
+                            Text { text: "Время задачи с одинаковыми остальными настройками"; font.bold: true; color: Theme.text; Layout.fillWidth: true; wrapMode: Text.WordWrap }
+                            Text { id: windowTimes; text: page.comparisonText(); color: Theme.muted; Layout.fillWidth: true; wrapMode: Text.WordWrap }
+                        }
+                        StudioButton {
+                            id: argsToggle
+                            visible: page.resultDetails && winnerCard.cfg.managed === true && page.arr(winnerCard.cfg, "extra_args").length > 0
+                            checkable: true; subtle: true
+                            text: checked ? "Скрыть дополнительные аргументы" : "Показать дополнительные аргументы"
+                        }
+                        Text {
+                            visible: argsToggle.visible && argsToggle.checked
+                            text: page.arr(winnerCard.cfg, "extra_args").map(arg => /\s/.test(arg) ? JSON.stringify(arg) : arg).join(" ")
+                            textFormat: Text.PlainText
+                            color: Theme.muted; font.family: "Consolas"; Layout.fillWidth: true; wrapMode: Text.Wrap
+                        }
+                    }
+                }
+                ResultDetail {
+                    visible: page.selectedJobPlan.mode === "adaptive" && (!page.adaptiveWinner.id || page.resultDetails) && !!text
+                    text: page.searchOutcome()
+                }
+                Text {
+                    visible: page.selectedJobPlan.mode === "adaptive" && (!page.adaptiveWinner.id || page.resultDetails) && !!text
+                    text: {
+                        const windows = page.arr(page.selectedJob, "earlier_larger_contexts").filter(n => n > 0).map(n => page.context(n))
+                        return windows.length ? "В прошлых замерах открывались окна " + windows.join(", ")
+                            + ". В этот подбор они не входили." : ""
+                    }
+                    Layout.fillWidth: true; wrapMode: Text.WordWrap; color: Theme.muted
+                }
+                Text { visible: !page.results.length; text: "Нет сохранённых результатов для выбранной модели или исследования."; color: Theme.muted; font.pixelSize: 14 }
+                Text { visible: page.results.length > 0 && !page.adaptiveWinner.id; text: page.conclusion(); color: Theme.text; font.pixelSize: 14; font.bold: true
+                    Layout.fillWidth: true; wrapMode: Text.WordWrap }
+                GridLayout {
+                    visible: page.results.length > 0 && (!page.adaptiveWinner.id || page.resultDetails)
+                    Layout.fillWidth: true
+                    columns: viewport.availableWidth >= 810 ? 2 : 1
+                    columnSpacing: 9; rowSpacing: 9
+                    StudioCard { Layout.fillWidth: true; Layout.alignment: Qt.AlignTop; Layout.preferredHeight: 440
                         ColumnLayout { anchors.fill: parent; anchors.margins: 7; spacing: 0
                             RowLayout { Layout.fillWidth: true; Layout.preferredHeight: 50
-                                ColumnLayout { Layout.fillWidth: true; spacing: 1
-                                    Text { text: "Сравнение конфигураций"; color: Theme.text; font.pixelSize: 18; font.bold: true }
-                                    Text { text: "Выберите строку для подробностей"; color: Theme.muted; font.pixelSize: 11 }
+                                ColumnLayout { Layout.fillWidth: true; Layout.minimumWidth: 0; spacing: 1
+                                    Text { text: "Сравнение конфигураций"; color: Theme.text; font.pixelSize: 16; font.bold: true; Layout.fillWidth: true; elide: Text.ElideRight }
+                                    Text { text: "Выберите строку для подробностей"; color: Theme.muted; font.pixelSize: 11; Layout.fillWidth: true; elide: Text.ElideRight }
                                 }
                                 StudioButton { text: "Копировать"; iconName: "copy"; onClicked: copyMenu.open()
                                     Menu { id: copyMenu; y: parent.height
@@ -272,7 +905,8 @@ Item {
                                     Text { text: "Память"; color: Theme.muted; Layout.preferredWidth: 52; font.pixelSize: 11 }
                                     Text { text: "MTP"; color: Theme.muted; Layout.preferredWidth: 67; font.pixelSize: 11 }
                                     Text { text: "Сценарий, с"; color: Theme.muted; Layout.fillWidth: true; font.pixelSize: 11 }
-                                    Text { text: "VRAM"; color: Theme.muted; Layout.preferredWidth: 58; font.pixelSize: 11 }
+                                    Text { text: "Ток/с"; color: Theme.muted; Layout.preferredWidth: 48; font.pixelSize: 11 }
+                                    Text { text: "Пик, ГиБ"; color: Theme.muted; Layout.preferredWidth: 50; font.pixelSize: 11 }
                                     Text { text: "Длинный вход"; color: Theme.muted; Layout.preferredWidth: 92; font.pixelSize: 11 }
                                 }
                             }
@@ -283,29 +917,58 @@ Item {
                                         Text { text: page.context(page.val(modelData,"context",page.val(cfg,"context",0))); color: Theme.text; Layout.preferredWidth: 64; font.pixelSize: 11 }
                                         Text { text: page.kv(page.val(cfg,"kv_type","")); color: Theme.text; Layout.preferredWidth: 52; font.pixelSize: 11 }
                                         Text { text: page.mtp(page.val(cfg,"mtp",false) ? page.val(cfg,"draft",1) : 0); color: Theme.text; Layout.preferredWidth: 67; font.pixelSize: 11 }
-                                        Text { text: page.fmt(page.val(modelData,"scenario_seconds",null))+" с"; color: Theme.text; Layout.fillWidth: true; font.pixelSize: 11 }
-                                        Text { text: page.fmt(page.val(modelData,"vram_gb",null)); color: Theme.text; Layout.preferredWidth: 58; font.pixelSize: 11 }
-                                        Text { text: page.longVerified(modelData) ? "Проверен" : "—"; color: page.longVerified(modelData) ? Theme.green : Theme.faint; Layout.preferredWidth: 92; font.pixelSize: 11 }
+                                        Text { text: page.fmt(modelData.scenario_seconds); color: Theme.text; Layout.fillWidth: true; font.pixelSize: 11 }
+                                        Text { text: page.fmt(modelData.decode_tps); color: Theme.text; Layout.preferredWidth: 48; font.pixelSize: 11 }
+                                        Text { text: page.fmt(modelData.vram_gb); color: Theme.text; Layout.preferredWidth: 50; font.pixelSize: 11 }
+                                        Text {
+                                            property var proof: modelData.id === page.winnerId ? page.chosenProof() : page.val(modelData,"long_context",{})
+                                            text: modelData.deep_session_view ? "Сессия" : proof.validated === true ? "Проверен" : proof.validated === false ? "Не пройден" : "—"
+                                            color: proof.validated === true ? Theme.green : proof.validated === false ? Theme.muted : Theme.faint
+                                            Layout.preferredWidth: 92; font.pixelSize: 11
+                                        }
                                     }
-                                    MouseArea { anchors.fill: parent; onClicked: { page.resultId=String(page.val(modelData,"id","")); bridge.selectResult(page.resultId) } }
+                                    MouseArea { anchors.fill: parent; onClicked: { page.preferredResultId=""; page.resultId=String(page.val(modelData,"id","")); bridge.selectResult(page.resultId) } }
                                 }
                             }
                         }
                     }
-                    StudioCard { Layout.preferredWidth: 265; Layout.preferredHeight: 440
-                        ColumnLayout { anchors.fill: parent; anchors.margins: 14; spacing: 9
+                    StudioCard { Layout.preferredWidth: 265; Layout.fillWidth: viewport.availableWidth < 810; Layout.alignment: Qt.AlignTop; Layout.preferredHeight: Math.max(440, resultDetailsBody.implicitHeight+28)
+                        ColumnLayout { id: resultDetailsBody; anchors.fill: parent; anchors.margins: 14; spacing: 9
                             Text { text: page.context(page.val(page.selectedResult(),"context",page.val(page.val(page.selectedResult(),"config",{}),"context",0)))+"  •  "+page.kv(page.val(page.val(page.selectedResult(),"config",{}),"kv_type",""))+"  •  "+page.mtp(page.val(page.val(page.selectedResult(),"config",{}),"mtp",false) ? page.val(page.val(page.selectedResult(),"config",{}),"draft",1) : 0); color: Theme.text; font.pixelSize: 16; font.bold: true; Layout.fillWidth: true; elide: Text.ElideRight }
-                            Text { text: page.fmt(page.val(page.selectedResult(),"scenario_seconds",null))+" с"; color: Theme.text; font.pixelSize: 21; font.bold: true }
-                            Text { text: page.val(page.selectedResult(),"benchmark_label","Агентский сценарий"); color: Theme.muted; font.pixelSize: 12 }
-                            Text { text: "VRAM                   "+page.fmt(page.val(page.selectedResult(),"vram_gb",null))+" ГБ"; color: Theme.muted; font.pixelSize: 12 }
-                            Text { text: "Длинный вход     "+(page.longVerified(page.selectedResult()) ? "Проверен" : "Не проверен"); color: page.longVerified(page.selectedResult()) ? Theme.green : Theme.muted; font.pixelSize: 12 }
+                            Text { text: host.metric(page.selectedResult().decode_tps, " ток/с"); color: Theme.text; font.pixelSize: 21; font.bold: true }
+                            Text { text: "Весь сценарий   " + host.metric(page.selectedResult().scenario_seconds, " с"); color: Theme.text; font.pixelSize: 13 }
+                            Text { visible: page.selectedResult().cold_ttft > 0
+                                text: "До первого токена   " + host.metric(page.selectedResult().cold_ttft, " с")
+                                color: Theme.muted; font.pixelSize: 12 }
+                            Text { visible: page.selectedResult().prefill_seconds > 0
+                                text: "Вход   " + host.metric(page.selectedResult().prefill_seconds, " с")
+                                      + "   ·   Генерация   " + host.metric(page.selectedResult().decode_seconds, " с")
+                                color: Theme.muted; font.pixelSize: 12 }
+                            Text { text: page.timingConclusion(page.selectedResult()); visible: !!text; Layout.fillWidth: true
+                                wrapMode: Text.WordWrap; color: Theme.text; font.pixelSize: 12 }
+                            GpuMemorySummary { row: page.selectedResult(); ui: host }
+                            StudioButton {
+                                objectName: "openStoredDeepSessionButton"
+                                visible: !!(page.selectedResult().deep_session_view || {}).result_id
+                                text: "Открыть сравнение длинной сессии"
+                                onClicked: {
+                                    const saved = page.selectedResult().deep_session_view
+                                    const linkedId = saved.source_winner_result_id || saved.winner_result_id
+                                    deepSessionDialog.show(linkedId, saved, !!linkedId && saved.needs_fact_check === true)
+                                }
+                            }
+                            Text { text: page.longInputText(page.selectedResult().id === page.winnerId ? page.chosenProof() : page.val(page.selectedResult(),"long_context",{}), null, "", null)
+                                color: page.longVerified(page.selectedResult()) ? Theme.green : Theme.muted; font.pixelSize: 12
+                                Layout.fillWidth: true; wrapMode: Text.WordWrap }
                             Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: Theme.border }
-                            Text { text: page.val(page.selectedResult(),"benchmark_label","")==="Архивный замер" ? "Архивный замер — вне новых рекомендаций" : (page.val(page.selectedResult(),"speed_status","")==="history" || page.val(page.selectedResult(),"reused",false) ? "Сценарий из истории" : "Новый замер сценария")+"\n"+(page.val(page.selectedResult(),"speed_created_at","") || page.val(page.selectedResult(),"created_at","")); color: Theme.muted; font.pixelSize: 11; wrapMode: Text.WordWrap; Layout.fillWidth: true }
+                            Text { text: page.val(page.selectedResult(),"benchmark_label","")==="Архивный замер" ? "Архивный замер — вне новых рекомендаций" : (page.val(page.selectedResult(),"speed_status","")==="history" || page.val(page.selectedResult(),"reused",false) ? "Сценарий из истории" : "Новый замер сценария")+"\n"+(page.displayDate(page.val(page.selectedResult(),"speed_created_at","") || page.val(page.selectedResult(),"created_at",""))); color: Theme.muted; font.pixelSize: 11; wrapMode: Text.WordWrap; Layout.fillWidth: true }
                             Text { visible: !!page.val(page.selectedResult(),"long_result_id",""); text: "Длинный вход: "+page.val(page.selectedResult(),"long_created_at","сохранённый замер"); color: Theme.muted; font.pixelSize: 11; wrapMode: Text.WordWrap; Layout.fillWidth: true }
-                            Text { text: page.val(page.val(page.selectedResult(),"config",{}),"runtime_name",page.val(page.draft,"runtime_id","")); color: Theme.muted; font.pixelSize: 11; wrapMode: Text.WordWrap; Layout.fillWidth: true }
+                            Text { text: page.val(page.val(page.selectedResult(),"config",{}),"runtime_name",""); color: Theme.muted; font.pixelSize: 11; wrapMode: Text.WordWrap; Layout.fillWidth: true }
                             Text { visible: page.val(page.selectedResult(),"status","completed")!=="completed" || !!page.val(page.selectedResult(),"error",""); text: page.val(page.selectedResult(),"error",page.val(page.selectedResult(),"status","")); color: Theme.red; font.pixelSize: 11; wrapMode: Text.WordWrap; Layout.fillWidth: true }
                             Item { Layout.fillHeight: true }
-                            StudioButton { Layout.fillWidth: true; text: "Использовать для запуска"; iconName: "player-play"; primary: true; enabled: !!page.val(page.selectedResult(),"id","") && page.val(page.selectedResult(),"status","completed")==="completed"; onClicked: bridge.applyExperimentResult(page.val(page.selectedResult(),"id","")) }
+                            StudioButton { visible: !page.adaptiveWinner.id; Layout.fillWidth: true; text: "Использовать для запуска"; iconName: "player-play"; primary: true; enabled: !bridge.busy && !!page.val(page.selectedResult(),"id","") && page.val(page.selectedResult(),"status","completed")==="completed"; onClicked: bridge.applyExperimentResult(page.val(page.selectedResult(),"id","")) }
+                            StudioButton { visible: !page.adaptiveWinner.id; Layout.fillWidth: true; text: "Запустить в чате"; enabled: !bridge.busy && page.selectedResult().status === "completed"; onClicked: bridge.launchResult(page.selectedResult().id, "chat") }
+                            StudioButton { visible: !page.adaptiveWinner.id; Layout.fillWidth: true; text: "Запустить в OpenCode"; enabled: !bridge.busy && page.selectedResult().status === "completed"; onClicked: bridge.launchResult(page.selectedResult().id, "opencode") }
                             StudioButton { Layout.fillWidth: true; text: "Создать похожее исследование"; iconName: "copy"; onClicked: { bridge.cloneExperiment(); page.view="builder" } }
                             StudioButton { Layout.fillWidth: true; text: "Открыть папку отчётов"; iconName: "folder"; subtle: true; onClicked: bridge.openReports() }
                         }
@@ -315,6 +978,7 @@ Item {
             Text { visible: page.val(page.preview,"status","")==="error" && page.view==="builder"; text: page.val(page.preview,"error",""); color: Theme.red; font.pixelSize: 12; wrapMode: Text.WordWrap; Layout.fillWidth: true }
         }
     }
+    DeepSessionDialog { id: deepSessionDialog; page: page }
     Dialog { id: conditionsDialog; objectName: "researchConditionsDialog"; title: "Общие условия исследования"; modal: true; anchors.centerIn: parent; width: Math.min(480,page.width-40); standardButtons: Dialog.Close
         background: Rectangle { color: Theme.panel2; border.color: Theme.border; radius: 7 }
         contentItem: ColumnLayout { spacing: 8
@@ -334,7 +998,7 @@ Item {
             StudioButton { Layout.fillWidth: true; text: "Копировать настройки запуска"; iconName: "copy"; onClicked: bridge.copyLaunchToResearch() }
         }
     }
-    Dialog { id: stopDialog; title: "Остановить исследование?"; modal: true; anchors.centerIn: parent; standardButtons: Dialog.Yes | Dialog.Cancel; onAccepted: bridge.cancelResearch()
+    Dialog { width: 400; id: stopDialog; title: "Остановить исследование?"; modal: true; anchors.centerIn: parent; standardButtons: Dialog.Yes | Dialog.Cancel; onAccepted: bridge.cancelResearch()
         contentItem: Text { text: "Завершённые замеры останутся в истории. Задание можно продолжить позже."; color: Theme.text; wrapMode: Text.WordWrap }
         background: Rectangle { color: Theme.panel2; border.color: Theme.border; radius: 6 }
     }

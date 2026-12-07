@@ -355,17 +355,23 @@ class StudioDesktopTests(unittest.TestCase):
             "requested_runs": 1, "requested_tokens_per_run": 512,
             "runs": [{"index": 1, "tokens": 512, "generation_seconds": 20.48,
                       "tokens_per_second": 25.0}],
-            "summary": {"median_scenario_seconds": 30.0}, "warnings": []}
+            "summary": {"median_scenario_seconds": 30.0, "median_tokens_per_second": 25.0}, "warnings": []}
         env = {"backend": "ollama", "runtime_build": "ollama-1", "hardware": "GPU-A",
                "driver": "D1", "verified": True}
         with patch("model_studio.benchmarks.research.environment_snapshot", return_value=env):
             self.studio.runBenchmark()
             self.assertIn("benchmark", self.workers.jobs)
+            self.assertEqual(self.studio.quickBenchmark["status"], "running")
+            self.studio._session_event("progress", {"message": "Агентский сценарий · ход 4/6"})
+            self.studio._pump()
+            self.assertIn("4/6", self.studio.quickBenchmark["phase"])
             self.workers.complete("benchmark")
         self.assertEqual(len(self.store.results(model["id"])), 1)
         self.studio._pump()
         self.assertEqual(self.studio.selectedResult["scenario_seconds"], 30.0)
         self.assertEqual(self.studio.selectedResult["model_id"], model["id"])
+        self.assertEqual(self.studio.quickBenchmark["status"], "completed")
+        self.assertEqual(self.studio.quickBenchmark["result"]["decode_tps"], 25.0)
         self.assertIn("history", self.workers.jobs)
         self.workers.complete("history")
         self.studio._pump()
@@ -587,3 +593,139 @@ class StudioDesktopTests(unittest.TestCase):
         self.core.prepare_external_client.assert_called_once_with()
         self.assertEqual(launch.call_args.args[1]["model_id"], "private-profile")
         self.assertEqual(launch.call_args.args[1]["model_name"], "My model")
+
+    def test_opencode_launch_mode_is_saved_and_terminal_preserves_browser(self):
+        self._model()
+        self.store.save_settings({"opencode_exe": "opencode.exe", "unrelated": "kept"})
+        self.studio._values["settings"] = self.store.settings()
+        project = self.store.add_project(str(self.root))
+        self.studio._values.update(selectedProject=project, projects=[project])
+        self.assertEqual(self.studio.openCodeMode, "web")
+        self.studio.setOpenCodeMode("tui")
+        self.assertEqual(self.studio.openCodeMode, "tui")
+        self.assertTrue(self.studio.openCodePreferencesSaving)
+        self.workers.complete("settings")
+        self.studio._pump()
+        self.assertEqual(self.store.settings()["opencode_mode"], "tui")
+        self.assertEqual(self.store.settings()["unrelated"], "kept")
+        self.assertFalse(self.studio.openCodePreferencesSaving)
+
+        browser = {"pid": 42, "mode": "web", "project": str(self.root)}
+        terminal = {"pid": 43, "mode": "tui", "project": str(self.root)}
+        self.studio._values["openCode"] = browser
+        self.core.prepare_external_client = Mock(side_effect=lambda: dict(self.core.snapshot))
+        with (
+            patch("model_studio.desktop.controllers.opencode.launch", return_value=terminal) as launch,
+            patch("model_studio.desktop.controllers.opencode.status", return_value=browser),
+            patch("model_studio.desktop.controllers.opencode.stop_web") as stop,
+        ):
+            self.studio.startFor("opencode")
+            self.workers.complete("start")
+            self.studio._values["session"] = dict(self.core.snapshot)
+            self.studio._pump()
+            self.workers.complete("opencode")
+            self.studio._pump()
+        self.assertEqual(launch.call_args.kwargs["mode"], "tui")
+        self.assertEqual(self.studio.openCode, browser)
+        self.assertIn("в отдельном терминале", self.studio.notice)
+        stop.assert_not_called()
+
+    def test_opencode_mode_and_full_settings_snapshots_preserve_parallel_changes(self):
+        self.store.save_settings({"server_exe": "before", "opencode_mode": "web"})
+        stale = self.store.settings()
+        self.studio._update(settings=stale)
+        self.studio.setOpenCodeMode("tui")
+        self.store.save_settings({**stale, "server_exe": "other writer"})
+        self.workers.complete("settings")
+        self.studio._pump()
+        self.assertEqual(self.store.settings()["server_exe"], "other writer")
+        self.assertEqual(self.store.settings()["opencode_mode"], "tui")
+        self.store.save_settings({**stale, "server_exe": "later writer"})
+        self.assertEqual(self.store.settings()["server_exe"], "later writer")
+        self.assertEqual(self.store.settings()["opencode_mode"], "tui")
+
+    def test_failed_opencode_mode_write_restores_last_saved_preference(self):
+        self.studio.setOpenCodeMode("tui")
+        self.assertEqual(self.studio.openCodeMode, "tui")
+        with patch.object(self.store, "set_opencode_preference", side_effect=OSError("cannot write")):
+            self.workers.complete("settings")
+            self.studio._pump()
+        self.assertEqual(self.studio.openCodeMode, "web")
+        self.assertFalse(self.studio.openCodePreferencesSaving)
+        self.assertIn("настройку запуска OpenCode", self.studio.error)
+
+    def test_confirmed_opencode_launch_uses_original_subagent_preference(self):
+        self._model()
+        project = self.store.add_project(str(self.root))
+        browser = {"pid": 42, "mode": "web", "project": str(self.root)}
+        self.studio._values.update(selectedProject=project, projects=[project], openCode=browser,
+                                   session={"status": "ready", "config": {"context": 8192}})
+        self.assertFalse(self.studio.openCodeAllowSubagents)
+        stale_settings = self.store.settings()
+        self.core.prepare_external_client = Mock(side_effect=lambda: dict(self.core.snapshot))
+        with (
+            patch("model_studio.desktop.controllers.opencode.launch", return_value=browser) as launch,
+            patch("model_studio.desktop.controllers.opencode.status", return_value=browser),
+            patch("model_studio.desktop.controllers.opencode.stop_web") as stop,
+        ):
+            self.studio.startFor("opencode")
+            self.assertNotIn("start", self.workers.jobs)
+
+            self.studio.setOpenCodeAllowSubagents(True)
+            self.workers.complete("settings")
+            self.studio._pump()
+            self.assertTrue(self.store.settings()["opencode_allow_subagents"])
+            self.store.save_settings({**stale_settings, "opencode_allow_subagents": False, "language": "ru"})
+            self.assertTrue(self.store.settings()["opencode_allow_subagents"])
+            self.assertEqual(self.store.settings()["language"], "ru")
+            self.assertEqual(self.studio.openCode, browser)
+            launch.assert_not_called()
+            stop.assert_not_called()
+
+            self.studio.confirmOperation(True)
+            self.workers.complete("start")
+            self.studio._values["session"] = dict(self.core.snapshot)
+            self.studio._pump()
+            self.workers.complete("opencode")
+            self.studio._pump()
+            self.assertEqual(launch.call_args.kwargs, {"mode": "web", "allow_subagents": False})
+
+            self.studio.openOpenCode()
+            self.workers.complete("opencode")
+            self.studio._pump()
+            self.assertEqual(launch.call_args.kwargs, {"mode": "web", "allow_subagents": True})
+
+    def test_startup_catalog_preview_never_passes_saved_rows_as_available(self):
+        model = self._model()
+        self.studio._values.update(models=[], selectedModel={}, catalogStatus="loading")
+
+        def scan(_settings):
+            self.studio._pump()
+            self.assertEqual(self.studio.catalogStatus, "loading")
+            self.assertEqual(self.studio.catalogPreview[0]["id"], model["id"])
+            self.assertNotIn("available", self.studio.catalogPreview[0])
+            self.assertEqual(self.studio.models, [])
+            self.assertEqual(self.studio.selectedModel, {})
+            return [{**model, "available": True}]
+
+        with patch.object(self.studio.catalog, "scan", side_effect=scan) as observed:
+            self.studio._loaded(self.studio._load(preview=True))
+        observed.assert_called_once()
+        self.assertEqual(self.studio.catalogStatus, "ready")
+        self.assertEqual(self.studio.catalogPreview, [])
+        self.assertTrue(self.studio.selectedModel["available"])
+
+    def test_running_catalog_refresh_keeps_validated_model_and_draft(self):
+        model = {**self._model(), "available": True}
+        self.studio._values.update(models=[model], selectedModel=model)
+        self.studio.setDraft("context", 49152)
+        with patch.object(self.studio.catalog, "scan", return_value=[{**model, "name": "Новое имя"}]):
+            self.studio.refresh()
+            self.assertEqual(self.studio.catalogStatus, "refreshing")
+            self.assertEqual(self.studio.selectedModel["id"], model["id"])
+            self.assertEqual(self.studio.draft["context"], 49152)
+            self.workers.complete("load")
+            self.studio._pump()
+        self.assertEqual(self.studio.catalogStatus, "ready")
+        self.assertEqual(self.studio.selectedModel["name"], "Новое имя")
+        self.assertEqual(self.studio.draft["context"], 49152)

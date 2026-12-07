@@ -38,12 +38,16 @@ def log_memory(path, model_path):
     offload = re.findall(r"offloaded\s+(\d+)\s*/\s*(\d+)\s+layers to GPU", text)
     layers = tuple(map(int, offload[-1])) if offload else None
     quants = re.findall(r"(?:print_info|llm_load_print_meta)[^\n]*?file type\s*=\s*([^\r\n]+)", text)
+    moe_cache = re.findall(r"\b(\w+)\s+MoE cache size\s*=\s*(\d+(?:\.\d+)?) MiB"
+                           r" for\s+(\d+(?:\.\d+)?) MiB of host experts", text)
     return {"vram_bytes": sum(gpu) if gpu else (0 if layers and layers[0] == 0 else None),
             "ram_estimate_bytes": sum(cpu) if cpu else None,
             "gpu_percent": None,  # A layer fraction must not masquerade as memory fraction.
             "offload": f"{layers[0]}/{layers[1]} слоёв на GPU" if layers else "Лог не сообщает offload",
             "offload_layers": layers[0] if layers else None,
             "total_layers": layers[1] if layers else None,
+            "moe_cache": [{"device": device, "capacity_mib": float(capacity), "host_experts_mib": float(host)}
+                          for device, capacity, host in moe_cache],
             "log_quantization": quants[-1].strip() if quants else None,
             "source": "llama-server startup log; model tensor buffers (excludes KV/compute)",
             "log_path": str(Path(path).resolve()), "log_mtime": Path(path).stat().st_mtime}

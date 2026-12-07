@@ -10,10 +10,12 @@ import os
 from pathlib import Path
 import sqlite3
 import tempfile
+from unicodedata import normalize
 from uuid import uuid4
 import zipfile
 
 from model_studio.attachments import MAX_IMAGE_BYTES, load_image, reference
+from model_studio.configuration import LaunchConfig
 
 
 def _now() -> str:
@@ -26,6 +28,13 @@ def _json(value: object) -> str:
 
 def _object(value: str | None) -> dict:
     return json.loads(value) if value else {}
+
+
+def launch_profile_name(name: str) -> tuple[str, str]:
+    display = normalize("NFC", name.strip()) if isinstance(name, str) else ""
+    if not display or len(display) > 100 or not display.isprintable():
+        raise ValueError("Введите имя профиля длиной от 1 до 100 символов.")
+    return display, normalize("NFC", display.casefold())
 
 
 def _page(limit: int | None, offset: int) -> tuple[str, tuple[int, ...]]:
@@ -144,6 +153,13 @@ class Store:
                                (str(uuid4()), old["id"], old["backend"], old["locator"],
                                 old["fingerprint"] or "null", old["available"], old["payload"]))
                 db.execute("INSERT INTO schema_migrations(version) VALUES (2)")
+            if not db.execute("SELECT 1 FROM schema_migrations WHERE version=3").fetchone():
+                db.execute("""CREATE TABLE launch_profiles (
+                    id TEXT PRIMARY KEY, model_id TEXT NOT NULL, name TEXT NOT NULL, name_key TEXT NOT NULL,
+                    config TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+                    UNIQUE(model_id, name_key), FOREIGN KEY(model_id) REFERENCES models(id) ON DELETE CASCADE
+                )""")
+                db.execute("INSERT INTO schema_migrations(version) VALUES (3)")
         with self._connection() as db:
             db.execute(f"PRAGMA journal_mode={self.journal_mode}")
 
@@ -155,9 +171,76 @@ class Store:
     def save_settings(self, settings: dict) -> dict:
         payload = dict(settings)
         with self._connection(write=True) as db:
+            row = db.execute("SELECT payload FROM settings WHERE id=1").fetchone()
+            old = _object(row[0]) if row else {}
+            # OpenCode launch preferences have their own writes; the settings form may submit an older snapshot.
+            for key in ("opencode_mode", "opencode_allow_subagents"):
+                if key in old:
+                    payload[key] = old[key]
+            for path in old.get("library_files", []):
+                if path not in payload.setdefault("library_files", []):
+                    payload["library_files"] = [*payload["library_files"], path]
+                projector = old.get("model_projectors", {}).get(path)
+                if projector and path not in payload.get("model_projectors", {}):
+                    payload["model_projectors"] = {**payload.get("model_projectors", {}), path: projector}
             db.execute("INSERT INTO settings(id,payload) VALUES (1,?) "
                        "ON CONFLICT(id) DO UPDATE SET payload=excluded.payload", (_json(payload),))
         return payload
+
+    def set_opencode_preference(self, key: str, value: str | bool) -> None:
+        valid_mode = key == "opencode_mode" and value in ("web", "tui")
+        valid_subagents = key == "opencode_allow_subagents" and type(value) is bool
+        if not (valid_mode or valid_subagents):
+            raise ValueError("Неизвестная настройка запуска OpenCode.")
+        with self._connection(write=True) as db:
+            row = db.execute("SELECT payload FROM settings WHERE id=1").fetchone()
+            payload = _object(row[0]) if row else {}
+            payload[key] = value
+            db.execute("INSERT INTO settings(id,payload) VALUES (1,?) "
+                       "ON CONFLICT(id) DO UPDATE SET payload=excluded.payload", (_json(payload),))
+
+    def launch_profiles(self, model_id: str | None = None) -> list[dict]:
+        sql = "SELECT id, model_id, name, config, created_at, updated_at FROM launch_profiles"
+        params = ()
+        if model_id is not None:
+            sql += " WHERE model_id=?"
+            params = (model_id,)
+        with self._connection() as db:
+            return [dict(row, config=_object(row["config"]))
+                    for row in db.execute(sql + " ORDER BY name_key, id", params)]
+
+    def save_launch_profile(self, model_id: str, name: str, config: LaunchConfig | dict, *,
+                            replace_existing: bool = False, expected_profile_id: str | None = None) -> dict:
+        name, key = launch_profile_name(name)
+        config = config if isinstance(config, LaunchConfig) else LaunchConfig.from_dict(config)
+        if not model_id or config.model_id != model_id:
+            raise ValueError("Профиль запуска должен принадлежать выбранной модели.")
+        payload = config.to_dict()
+        written_at = _now()
+        with self._connection(write=True) as db:
+            existing = db.execute("SELECT id, created_at FROM launch_profiles WHERE model_id=? AND name_key=?",
+                                  (model_id, key)).fetchone()
+            if expected_profile_id is not None and (not existing or existing["id"] != expected_profile_id):
+                raise ValueError("Профиль с этим именем изменился. Обновите список и повторите сохранение.")
+            if existing is not None:
+                if not replace_existing:
+                    raise ValueError("Профиль с таким именем уже существует.")
+                profile_id, created_at = existing["id"], existing["created_at"]
+                db.execute("UPDATE launch_profiles SET name=?, config=?, updated_at=? WHERE id=?",
+                           (name, _json(payload), written_at, profile_id))
+            else:
+                if not db.execute("SELECT 1 FROM models WHERE id=?", (model_id,)).fetchone():
+                    raise ValueError("Модель профиля отсутствует в каталоге.")
+                profile_id, created_at = str(uuid4()), written_at
+                db.execute("INSERT INTO launch_profiles VALUES (?,?,?,?,?,?,?)",
+                           (profile_id, model_id, name, key, _json(payload), created_at, written_at))
+        return {"id": profile_id, "model_id": model_id, "name": name, "config": payload,
+                "created_at": created_at, "updated_at": written_at}
+
+    def delete_launch_profile(self, model_id: str, profile_id: str) -> bool:
+        with self._connection(write=True) as db:
+            cursor = db.execute("DELETE FROM launch_profiles WHERE model_id=? AND id=?", (model_id, profile_id))
+            return cursor.rowcount == 1
 
     def add_project(self, path: str | Path) -> dict:
         resolved = str(Path(path).expanduser().resolve(strict=True))
@@ -205,7 +288,10 @@ class Store:
         with self._connection() as db:
             return [dict(r) for r in db.execute("SELECT * FROM projects ORDER BY last_used DESC")]
 
-    def upsert_model(self, record: dict) -> dict:
+    def register_library_model(self, record: dict, original: dict | None) -> dict:
+        return self.upsert_model(record, library=True, original=original)
+
+    def upsert_model(self, record: dict, *, library: bool = False, original: dict | None = None) -> dict:
         row = dict(record)
         row.setdefault("id", str(uuid4()))
         row.setdefault("available", True)
@@ -218,6 +304,27 @@ class Store:
         stamp = _json(row.get("fingerprint")) if row.get("fingerprint") is not None else None
         now = _now()
         with self._connection(write=True) as db:
+            if library:
+                if original:
+                    prior = db.execute("SELECT payload FROM models WHERE id=?", (original["id"],)).fetchone()
+                    if not prior or _object(prior[0]) != original:
+                        raise RuntimeError("Каталог изменился во время импорта. Повторите операцию.")
+                saved = db.execute("SELECT payload FROM settings WHERE id=1").fetchone()
+                settings = _object(saved[0]) if saved else {}
+                settings["library_root"] = str(Path(row["path"]).parent.parent)
+                for key in ("known_files", "library_files"):
+                    settings[key] = list(dict.fromkeys([*settings.get(key, []), row["path"]]))
+                if row.get("projector_path"):
+                    settings.setdefault("model_projectors", {})[row["path"]] = row["projector_path"]
+                if original:
+                    from runtime_profiles import model_key
+                    profiles = settings.get("model_profiles", {})
+                    profile = next((value for path, value in profiles.items()
+                                    if model_key(path) == model_key(original["path"])), None)
+                    if profile is not None:
+                        profiles[row["path"]] = profile
+                db.execute("INSERT INTO settings(id,payload) VALUES(1,?) "
+                           "ON CONFLICT(id) DO UPDATE SET payload=excluded.payload", (_json(settings),))
             existing = db.execute("SELECT created_at FROM models WHERE id=?", (row["id"],)).fetchone()
             row["created_at"] = existing[0] if existing else row.get("created_at", now)
             row["updated_at"] = now
@@ -258,8 +365,9 @@ class Store:
             old = db.execute("""SELECT * FROM models WHERE backend='gguf' AND digest=?
                 AND identity_verified=1 AND available=0 AND id<>? ORDER BY created_at LIMIT 1""",
                 (row["digest"], provisional_id)).fetchone()
-            if old is None or db.execute("SELECT 1 FROM benchmark_results WHERE model_id=? LIMIT 1",
-                                         (provisional_id,)).fetchone():
+            if old is None or any(db.execute(f"SELECT 1 FROM {table} WHERE model_id=? LIMIT 1",
+                                             (provisional_id,)).fetchone()
+                                  for table in ("benchmark_results", "launch_profiles")):
                 return row
             canonical = _object(old["payload"])
             row["id"] = old["id"]
@@ -356,6 +464,11 @@ class Store:
                 VALUES (?,?,?,?,?,?)""", (row["id"], row.get("model_id"), row.get("research_id"),
                                        row.get("status"), row["created_at"], _json(row)))
         return row
+
+    def result(self, result_id: str) -> dict | None:
+        with self._connection() as db:
+            row = db.execute("SELECT payload FROM benchmark_results WHERE id=?", (result_id,)).fetchone()
+            return _object(row[0]) if row else None
 
     def results(self, model_id: str | None = None, limit: int | None = None,
                 offset: int = 0) -> list[dict]:

@@ -86,7 +86,7 @@ Item {
             Item { Layout.preferredHeight: 14 }
         }
     }
-    Dialog { id: restoreDialog; title: "Восстановить данные?"; modal: true; anchors.centerIn: parent; standardButtons: Dialog.Yes | Dialog.Cancel; onAccepted: bridge.restoreBackup()
+    Dialog { width: 400; id: restoreDialog; title: "Восстановить данные?"; modal: true; anchors.centerIn: parent; standardButtons: Dialog.Yes | Dialog.Cancel; onAccepted: bridge.restoreBackup()
         contentItem: Text { text: "Текущие локальные данные будут заменены резервной копией."; color: Theme.text; wrapMode: Text.WordWrap }
         background: Rectangle { color: Theme.panel2; border.color: Theme.border; radius: 6 }
     }

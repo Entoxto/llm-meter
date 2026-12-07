@@ -86,6 +86,24 @@ class InventoryTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             gguf_metadata(path)
 
+    def test_tokenizer_string_array_preserves_the_following_metadata(self):
+        path = self.root / "tokenizer.gguf"
+
+        def string(value):
+            return struct.pack("<Q", len(value)) + value
+
+        header = b"GGUF" + struct.pack("<IQQ", 3, 0, 2)
+        array = string(b"tokenizer.ggml.tokens") + struct.pack("<IIQ", 9, 8, 3)
+        array += b"".join(string(token) for token in (b"", b"token", b"x" * 8193))
+        architecture = string(b"general.architecture") + struct.pack("<I", 8) + string(b"test")
+        path.write_bytes(header + array + architecture)
+        self.assertEqual(gguf_metadata(path)["general.architecture"], "test")
+
+        path.write_bytes(header + array[:-1])
+        rows, errors = scan_gguf([], [path])
+        self.assertFalse(errors)
+        self.assertIn("Неполный GGUF metadata", rows[0]["error"])
+
     def test_settings_preserve_removed_default_folder(self):
         path = self.root / "settings.json"
         save_settings(path, {"model_dirs": [], "server_exe": "test"})

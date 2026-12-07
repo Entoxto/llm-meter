@@ -326,6 +326,11 @@ class Telemetry:
             sample["errors"].append("Удалённый сервер: локальная аппаратная телеметрия не используется.")
             return sample
         sample["ram"] = system_ram()
+        self.sample_devices(sample)
+        return sample
+
+    def sample_devices(self, sample):
+        """Read device-wide NVIDIA counters without making a request to the model server."""
         if self.smi:
             try:
                 result = subprocess.run(
@@ -345,7 +350,6 @@ class Telemetry:
                 sample["errors"].append(f"nvidia-smi: {exc}")
         else:
             sample["errors"].append("nvidia-smi не найден: загрузка GPU недоступна.")
-        return sample
 
 
 def selected_resident(models, model, digest=None):

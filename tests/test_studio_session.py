@@ -259,6 +259,18 @@ class SessionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "PNG or JPEG"):
             self.session.chat([{"role": "user", "content": "hello", "images": [base64.b64encode(b"GIF89a").decode()]}])
 
+    def test_readiness_timeout_bounds_one_candidate_without_cancelling_the_lease(self):
+        config = LaunchConfig("model.gguf", executable="llama-server.exe")
+        with patch("model_studio.session.ManagedRuntime") as runtime:
+            runtime.return_value.start.side_effect = RuntimeError("runtime startup timed out")
+            with self.session.research_operation() as lease:
+                with self.assertRaisesRegex(RuntimeError, "timed out"):
+                    lease.start(config, readiness_timeout=120)
+                self.assertEqual(runtime.return_value.start.call_args.kwargs["timeout"], 120)
+                self.assertFalse(lease.cancel_event.is_set())
+                lease.start(self.config)
+                self.assertEqual(lease.snapshot["status"], "ready")
+
     def test_research_lease_keeps_exclusivity_and_restores_with_new_token(self):
         with self.session.research_operation() as lease:
             self.assertEqual(lease.snapshot["busy"], "research")
@@ -313,7 +325,7 @@ class SessionTests(unittest.TestCase):
 
         config = LaunchConfig(model=str(model), executable=str(server), context=100000,
                               host=f"http://127.0.0.1:{port}", reasoning="off", kv_type="q8_0",
-                              capabilities=("reasoning", "kv-cache"))
+                              capabilities=("reasoning", "kv-cache"), extra_args=("--moe-cache-mib", "5120"))
         runtime = ManagedRuntime(Path(self.temp.name) / "logs")
         with patch("model_studio.backends.process.OwnedProcess", Process), \
              patch("model_studio.backends.process.LlamaCppBackend", Backend):
@@ -324,6 +336,7 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(args_seen[args_seen.index("--reasoning") + 1], "off")
         self.assertEqual(args_seen[args_seen.index("--cache-type-k") + 1], "q8_0")
         self.assertEqual(args_seen[args_seen.index("--cache-type-v") + 1], "q8_0")
+        self.assertEqual(args_seen[args_seen.index("--moe-cache-mib") + 1], "5120")
         self.assertNotIn("--reasoning-budget", args_seen)
         runtime.stop()
         args_seen.clear()

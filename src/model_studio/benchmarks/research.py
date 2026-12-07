@@ -141,13 +141,17 @@ def _artifact(store, config: LaunchConfig) -> dict:
 def verify_benchmark_model(store, config: LaunchConfig, cancel=None) -> LaunchConfig:
     """Finish identity verification before spending time on measurements."""
     from model_studio.catalog import Catalog
-    from inventory import fingerprint
     row = next((r for r in store.models() if r["id"] == config.model_id), None)
     if row is None:
         raise ValueError("Модель отсутствует в каталоге. Обновите список моделей.")
     if row.get("backend") == "gguf":
-        if row.get("fingerprint") and list(fingerprint(Path(config.model))) != row["fingerprint"]:
-            raise ValueError("Файл модели изменился. Обновите каталог перед тестом.")
+        if row.get("fingerprint"):
+            try:
+                if Path(config.model).resolve() != Path(row["path"]).resolve():
+                    raise ValueError("Путь к файлу модели изменился.")
+                Catalog.check_weights(row)
+            except (OSError, RuntimeError, ValueError) as exc:
+                raise ValueError("Файл модели изменился. Обновите каталог перед тестом.") from exc
         if not row.get("identity_verified") or not row.get("digest"):
             row = Catalog(store).hash_model(row["id"], cancel)
     if not row.get("identity_verified") or not row.get("digest"):
@@ -269,7 +273,9 @@ def prepare_result(store, config, measured: dict, plan: dict | None = None, clie
     if actual is not None:
         effective["context"] = actual
     runs = [{k: run.get(k) for k in _RUN_KEYS if k in run} for run in measured.get("runs", [])]
-    mtp_verified = not config.mtp or any((run.get("draft_n") or 0) > 0 for run in runs)
+    # A runtime can omit counters on one turn even when it reports drafts on another.
+    draft_counts = (item.get("draft_n") for run in runs for item in (run, *(run.get("turns") or [])))
+    mtp_verified = not config.mtp or any(type(count) is int and count > 0 for count in draft_counts)
     memory = dict(placement.get("memory") or {k: info.get(k) for k in
                                               ("vram_bytes", "ram_estimate_bytes", "gpu_percent")})
     memory["source"] = info.get("memory_source") or placement.get("memory_source") or "runtime placement"
@@ -379,7 +385,7 @@ def prepare_result(store, config, measured: dict, plan: dict | None = None, clie
             "model_info": {key: info.get(key) for key in
                            ("quantization", "quantization_source", "model_size_bytes",
                             "model_size_source", "context_limit", "context_source",
-                            "offload", "memory_source", "runtime_profile", "mtp_status")
+                            "offload", "memory_source", "runtime_profile", "mtp_status", "moe_cache")
                            if key in info},
             "warnings": warnings, "blocking_reasons": blocking_reasons,
             "comparison_eligible": not blocking_reasons,
@@ -536,6 +542,9 @@ def restore_session(lease, initial: dict) -> str | None:
 def run_research(session, store, config, plan: dict, emit=None,
                  cancel: threading.Event | None = None) -> dict:
     """Run a bounded baseline, feature, context and optional KV sequence."""
+    if plan.get("mode") == "adaptive":
+        from .adaptive import run_adaptive
+        return run_adaptive(session, store, config, plan, emit, cancel)
     if plan.get("scope") == "experiment":
         from .experiment import run_experiment
         return run_experiment(session, store, config, plan, emit, cancel)

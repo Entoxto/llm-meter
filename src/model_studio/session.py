@@ -40,6 +40,7 @@ class SessionController:
         self._owned: ManagedRuntime | None = None
         self._error = None
         self._research_thread = None
+        self._restoring = False
         self._research_step_depth = 0
 
     @property
@@ -133,7 +134,7 @@ class SessionController:
             client.cancel()
         return True
 
-    def start(self, config: LaunchConfig) -> dict:
+    def start(self, config: LaunchConfig, *, readiness_timeout: int | None = None) -> dict:
         if not isinstance(config, LaunchConfig):
             config = LaunchConfig.from_dict(config)
         with self._lock:
@@ -160,13 +161,21 @@ class SessionController:
                 client = OllamaBackend(config.host, config.context)
                 client.client.reasoning = config.reasoning
                 client.prepare(config.model)
-                with without_generation_timeout(client) if self._nested_research() else nullcontext():
-                    client.preload(config.model, stop)
+                previous_timeout = client.client.stream_timeout
+                if readiness_timeout is not None:
+                    client.client.stream_timeout = readiness_timeout
+                try:
+                    with without_generation_timeout(client) if (self._nested_research()
+                            and not self._restoring and readiness_timeout is None) else nullcontext():
+                        client.preload(config.model, stop)
+                finally:
+                    client.client.stream_timeout = previous_timeout
                 model_id = config.model
             elif config.managed:
                 owned = ManagedRuntime(self.logs_dir)
                 client, model_id = owned.start(config, stop, self._publish,
-                                               timeout=None if self._nested_research() else 120)
+                                               timeout=readiness_timeout if readiness_timeout is not None else
+                                               None if self._nested_research() and not self._restoring else 120)
             else:
                 client = LlamaCppBackend(config.host, config.context)
                 model_id = config.model
@@ -320,6 +329,7 @@ class SessionController:
         finally:
             with self._lock:
                 self._research_thread = None
+                self._restoring = False
             self._finish(operation)
 
     def begin_restoration(self) -> threading.Event:
@@ -327,6 +337,7 @@ class SessionController:
         with self._lock:
             if not self._nested_research() or self._research_step_depth:
                 raise SessionBusy("Restoration can start only between steps of the research lease.")
+            self._restoring = True
             self._stop = threading.Event()
             return self._stop
 

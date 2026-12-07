@@ -4,6 +4,20 @@ from model_studio.benchmarks.reports import model_report_text, reports_text, exp
 
 
 class BulkReportTests(unittest.TestCase):
+    def test_interactive_report_keeps_history_and_response_latencies_separate(self):
+        winner = {"id": "w", "config": {"context": 131072},
+                  "summary": {"median_tokens_per_second": 32, "median_scenario_seconds": 12}}
+        job = {"plan": {"mode": "adaptive"}, "goal": "opencode",
+               "selection_policy": "opencode_interactive_v2", "winner_result_id": "w",
+               "winner_first_tool_seconds": 8.7, "winner_followup_seconds": 0.43,
+               "winner_followup_cached_tokens": 0, "winner_long_context_accepted_tokens": 4048}
+        report = experiment_report_text([winner], "Qwen", job)
+        for expected in ("Выбранное окно · 131072", "Скорость генерации · 32 ток/с",
+                         "До начала вызова инструмента · 8.7 с",
+                         "До начала ответа после инструмента · 0.43 с",
+                         "Токенов из кеша на втором шаге · 0", "Проверенный длинный ввод · 4048"):
+            self.assertIn(expected, report)
+
     def test_summary_and_full_history_are_distinct_actions(self):
         rows = [{"id": "one", "status": "completed", "summary": {"median_tokens_per_second": 12}}]
         compact = model_report_text(rows, "Модель", include_history=False)

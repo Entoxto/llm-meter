@@ -14,8 +14,8 @@ Button {
     background: Rectangle {
         radius: 6
         color: !control.enabled ? "#1b2735" : control.primary ? (control.down ? "#5136d0" : control.hovered ? "#6247ff" : Theme.violet) : control.subtle ? "transparent" : control.hovered ? "#25334a" : Theme.panel2
-        border.color: control.primary ? "#866fff" : control.danger ? Theme.red : control.subtle ? "transparent" : "#50617e"
-        border.width: control.subtle ? 0 : 1
+        border.color: control.visualFocus ? Theme.text : control.primary ? "#866fff" : control.danger ? Theme.red : control.subtle ? "transparent" : "#50617e"
+        border.width: control.visualFocus ? 2 : control.subtle ? 0 : 1
         opacity: control.enabled ? 1 : 0.55
     }
     contentItem: Item {
