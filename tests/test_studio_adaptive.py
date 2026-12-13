@@ -129,7 +129,7 @@ class FakeSession:
 
 
 class AdaptiveTests(unittest.TestCase):
-    def _archived_window(self, config, duration, *, run_id="window-fixture"):
+    def _archived_window(self, config, duration, *, run_id="window-fixture", elapsed=None):
         runtime = FixtureRuntime()
         runtime.context = config.context
         result = measure(runtime, "fixture", "opencode", config.context, 1, threading.Event())
@@ -146,6 +146,8 @@ class AdaptiveTests(unittest.TestCase):
         if cache is not None:
             saved["model_info"]["moe_cache"] = result["model_info"]["moe_cache"]
         saved.update(adaptive_goal="opencode", research_id=run_id, goal_evidence=result["goal_evidence"])
+        if elapsed is not None:
+            saved["adaptive_elapsed_seconds"] = elapsed
         return self.store.save_result(saved)
 
     def test_device_memory_is_sampled_separately_from_model_buffers(self):
@@ -248,6 +250,64 @@ class AdaptiveTests(unittest.TestCase):
         second = run_research(second_runtime, self.store, self.config, plan)
         self.assertEqual(second["winner_long_context_result_id"], evidence["id"])
         self.assertFalse(second_runtime.starts)
+
+    def test_resume_after_first_history_probe_measures_only_missing_sizes(self):
+        plan = {**self.plan, "goal": "opencode", "max_context": 32768, "skip_existing": False}
+        cancel = threading.Event()
+
+        def stop_after_probe(event, payload):
+            if event == "research_result" and payload["result"].get("adaptive_stage") == "long_input":
+                cancel.set()
+
+        first = run_research(FakeSession(), self.store, self.config, plan, stop_after_probe, cancel)
+        self.assertEqual(first["status"], "cancelled")
+        runtime = FakeSession()
+        with patch.object(adaptive, "measure_tool_context", wraps=measure_tool_context) as probe:
+            resumed = resume_research(runtime, self.store, first["id"])
+        self.assertEqual([call.kwargs["input_tokens"] for call in probe.call_args_list], [8192, 16384])
+        self.assertTrue(resumed["completed_steps"][-1]["reused"])
+        self.assertFalse(any(path == "/v1/chat/completions" for path, _ in runtime.client.requests))
+        self.assertEqual(resumed["winner_long_context_accepted_tokens"], 16384)
+
+    def test_resume_with_reuse_observes_latency_of_saved_probe(self):
+        plan = {**self.plan, "goal": "opencode", "max_context": 32768}
+        cancel = threading.Event()
+
+        def slow_probe(*args, **kwargs):
+            result = measure_tool_context(*args, **kwargs)
+            result["long_context"]["first_useful_seconds"] = 20
+            cancel.set()
+            return result
+
+        with patch.object(adaptive, "measure_tool_context", side_effect=slow_probe):
+            first = run_research(FakeSession(), self.store, self.config, plan, cancel=cancel)
+        self.assertEqual(first["status"], "cancelled")
+        runtime = FakeSession()
+        resumed = resume_research(runtime, self.store, first["id"])
+        self.assertEqual(runtime.starts, [])
+        self.assertEqual(resumed["winner_long_context_accepted_tokens"], 4096)
+
+    def test_preview_reads_history_once_and_excludes_reusable_document_windows(self):
+        run_research(FakeSession(), self.store, self.config, self.plan)
+        with patch.object(self.store, "results", wraps=self.store.results) as read:
+            preview = adaptive.preview_adaptive(self.store, self.config, self.plan)
+        self.assertEqual(read.call_count, 1)
+        self.assertEqual(preview["reusable_contexts"], [16384, 32768, 65536, 131072, 262144])
+        self.assertEqual(preview["estimate_max_seconds"], 0)
+        fresh = adaptive.preview_adaptive(self.store, self.config, {**self.plan, "skip_existing": False})
+        self.assertEqual(fresh["reusable_contexts"], [])
+
+    def test_fresh_opencode_search_starts_from_baseline_and_reads_history_once(self):
+        self._archived_window(replace(self.config, context=131072), 10)
+        plan = {**self.plan, "goal": "opencode", "skip_existing": False, "max_configs": 1}
+        with patch.object(self.store, "results", wraps=self.store.results) as read:
+            preview = adaptive.preview_adaptive(self.store, self.config, plan)
+        self.assertEqual(read.call_count, 1)
+        self.assertEqual(preview["window_source"], "default")
+        runtime = FakeSession()
+        result = run_research(runtime, self.store, self.config, plan)
+        self.assertEqual(result["completed_steps"][0]["context"], 32768)
+        self.assertFalse(any(step["reused"] for step in result["completed_steps"]))
 
     def test_larger_unverified_opencode_window_does_not_replace_verified_window(self):
         plan = {**self.plan, "goal": "opencode", "max_context": 32768}
@@ -372,6 +432,56 @@ class AdaptiveTests(unittest.TestCase):
         self.assertEqual(result["capacity_context"], 98304)
         failed_or_expanded = [step for step in result["completed_steps"] if step["stage"] == "context"]
         self.assertLessEqual(len(failed_or_expanded), 5)
+
+    def test_context_mismatch_skips_placement_retry(self):
+        runtime = FakeSession()
+        stages = []
+
+        def emit(event, payload):
+            if event == "research_progress":
+                stages.append(payload.get("stage"))
+
+        def clamped_resident(model):
+            return {"context_length": min(runtime.client.context, 8192)}
+
+        with patch.object(runtime.client, "resident", clamped_resident), \
+             patch.object(runtime, "start", wraps=runtime.start) as start:
+            result = run_research(runtime, self.store, self.config,
+                                  {**self.plan, "max_context": 16384}, emit=emit)
+        self.assertNotIn("placement", stages)
+        self.assertEqual({call.args[0].gpu_layers for call in start.call_args_list}, {99})
+        self.assertEqual(result["status"], "completed")
+        winner = next(row for row in self.store.results() if row["id"] == result["winner_result_id"])
+        self.assertEqual(winner["config"]["context"], 8192)
+        self.assertEqual(winner["config"]["gpu_layers"], 99)
+
+    def test_startup_error_with_memory_statistics_skips_placement_retry(self):
+        runtime = FakeSession()
+        error = ("Server context 8192 differs from requested 16384 beyond the allowed "
+                 "managed-server upward adjustment.\nCUDA0 memory breakdown: 5200 MiB")
+        with patch.object(runtime, "start", return_value={"status": "error", "error": error}) as start:
+            result = run_research(runtime, self.store, self.config, {**self.plan, "max_configs": 2})
+        self.assertEqual([(call.args[0].context, call.args[0].gpu_layers) for call in start.call_args_list],
+                         [(16384, 99), (8192, 99)])
+        self.assertEqual(result["completed_steps"][0]["reason"], error)
+
+    def test_memory_error_still_reaches_placement_retry(self):
+        runtime = FakeSession()
+        start_session = runtime.start
+
+        def limited_start(config, **kwargs):
+            if config.gpu_layers == 99 and config.context == 16384:
+                return {"status": "error", "error": "out of memory"}
+            return start_session(config, **kwargs)
+
+        with patch.object(runtime, "start", side_effect=limited_start) as start:
+            result = run_research(runtime, self.store, self.config, {**self.plan, "max_context": 16384})
+        launches = [(call.args[0].context, call.args[0].gpu_layers) for call in start.call_args_list]
+        self.assertIn((16384, 24), launches)
+        self.assertIn("placement", [step["stage"] for step in result["completed_steps"]])
+        self.assertEqual(result["status"], "completed")
+        winner = next(row for row in self.store.results() if row["id"] == result["winner_result_id"])
+        self.assertEqual(winner["config"]["gpu_layers"], 24)
 
     def test_preview_uses_long_timing_even_when_extraction_failed(self):
         plan = {**self.plan, "goal": "opencode"}
@@ -653,6 +763,82 @@ class AdaptiveTests(unittest.TestCase):
         self.assertEqual(result["largest_observed_context"], 262144)
         self.assertNotIn(524288, runtime.starts)
 
+    def test_window_anchor_uses_all_matching_trials_from_the_latest_series(self):
+        baseline = self._archived_window(replace(self.config, context=32768), 8)
+        wide = replace(self.config, context=131072)
+        recent = [self._archived_window(wide, seconds) for seconds in (24, 8, 8)]
+        older = [self._archived_window(wide, 24, run_id="older") for _ in range(3)]
+        def plan(rows):
+            return adaptive._history_window_plan(self.config, 32768, 262144, rows, 1,
+                                                 baseline["artifact"], baseline["environment"])[0]
+        self.assertEqual(plan([*recent, *older, baseline])["window_anchor_context"], 131072)
+        ungrouped = [{**row, "research_id": None} for row in recent]
+        self.assertEqual(plan([*ungrouped, baseline])["window_slow_bound_context"], 131072)
+
+    def test_confirmation_budget_includes_startup_of_the_missing_finalist(self):
+        config = replace(self.config, context=131072, capabilities=("mtp",))
+        self._archived_window(config, 10.1)
+        self._archived_window(config, 10.0)
+        self._archived_window(replace(config, mtp=True, draft=2), 10.1, elapsed=50)
+        plan = {**self.plan, "goal": "opencode", "max_context": 131072, "budget_seconds": 30}
+        with (patch.object(adaptive, "verify_benchmark_model", return_value=config),
+              patch.object(adaptive, "measure", wraps=measure) as live,
+              patch("model_studio.benchmarks.recommendations.historical_mtp_draft", return_value=2)):
+            result = run_research(FakeSession(), self.store, config, plan)
+        self.assertIsNotNone(result["winner_result_id"])
+        live.assert_not_called()
+
+    def test_decision_view_separates_timeout_from_measured_cost_and_rejects_other_jobs(self):
+        from model_studio.benchmarks.reports import experiment_report_text
+        base = replace(self.config, context=131072, extra_args=("--moe-cache-mib", "5120"))
+        winner = self._archived_window(base, 6.52)
+        larger = self._archived_window(replace(base, context=262144), 23.51)
+        timeout = self._archived_window(replace(base, context=196608), 9)
+        timeout.update(status="error", adaptive_interactive_timeout=True, summary=None,
+                       adaptive_observed_context=196608, error="Первый полезный ответ не появился за 30 с")
+        unrelated = self._archived_window(replace(base, context=163840), 1)
+        rows = [winner, larger, timeout, unrelated]
+        job = {"id": "test", "selection_policy": "opencode_interactive_v2", "goal": "opencode",
+               "plan": {"mode": "adaptive", "goal": "opencode"}, "winner_result_id": winner["id"],
+               "completed_steps": [{"stage": "context", "result_id": r["id"]} for r in rows[:3]]}
+        view = adaptive.describe_adaptive_result(job, rows)
+        items = {item["key"]: item for item in view["decision_items"]}
+        self.assertIn("16,99 с", items["window"]["headline"])
+        self.assertIn("192K", items["window"]["detail"])
+        self.assertNotIn("160K", items["window"]["detail"])
+        self.assertIn("5 ГиБ", items["experts"]["headline"])
+        self.assertIn("нет пары", items["mtp"]["headline"])
+        self.assertIn("16,99 с", experiment_report_text(rows, "fixture", {**job, **view}))
+        self.assertNotIn("decision_items", job)
+        for field, difference in (("environment", {"driver": "other"}), ("artifact", {"digest": "other"}),
+                                  ("workload", {"signature": "different"}), ("config", {"gpu_layers": 23}),
+                                  ("effective_config", {"kv_type": "q8_0"})):
+            with self.subTest(field=field):
+                changed = {**larger, field: {**larger[field], **difference}}
+                item = adaptive.describe_adaptive_result(job, [winner, changed])["decision_items"][0]
+                self.assertIn("Нет замера", item["headline"])
+        self.assertNotIn("decision_items", adaptive.describe_adaptive_result({**job, "selection_policy": None}, rows))
+
+    def test_decision_mtp_speed_requires_two_linked_repeats_with_matching_lengths(self):
+        config = replace(self.config, capabilities=("mtp",))
+        off = self._archived_window(config, 6.5)
+        on = self._archived_window(replace(config, mtp=True, draft=2), 6.6)
+        for row, rate in ((off, 40), (on, 55)):
+            row["summary"]["median_tokens_per_second"] = rate
+            row["runs"] = [{"turns": [{"tokens": 65}]}]
+        job = {"winner_result_id": on["id"], "selection_policy": "opencode_interactive_v2",
+               "completed_steps": [{"result_id": r["id"]} for r in (off, on)],
+               "confirmation_result_ids": {off["id"]: "repeat-off", on["id"]: "repeat-on"}}
+        repeats = [{**off, "id": "repeat-off"}, {**on, "id": "repeat-on"}]
+        def explain():
+            return adaptive.describe_adaptive_result(job, [off, on, *repeats])["decision_items"][1]
+        self.assertIn("55", explain()["detail"])
+        repeats[1]["runs"] = [{"turns": [{"tokens": 48}]}]
+        self.assertNotIn("ток/с", explain()["detail"])
+        repeats[1]["runs"] = on["runs"]
+        job["confirmation_result_ids"] = {}
+        self.assertNotIn("ток/с", explain()["detail"])
+
     def test_archived_confirmation_only_measures_missing_side_of_mtp_pair(self):
         config = replace(self.config, context=131072, capabilities=("mtp",))
         self._archived_window(config, 10.1)
@@ -678,6 +864,10 @@ class AdaptiveTests(unittest.TestCase):
         self.assertEqual(live.call_count, 1)
         repeats = [step for step in result["completed_steps"] if step["stage"] == "confirmation"]
         self.assertEqual([(step["context"], step["config"]["mtp"]) for step in repeats], [(131072, True)])
+        self.assertEqual(len(result["confirmation_result_ids"]), 2)
+        view = adaptive.describe_adaptive_result(result, self.store.results())
+        self.assertEqual(len(view["mtp_control_pair"]), 2)
+        self.assertTrue(all("confirmation" in sample for sample in view["mtp_control_pair"]))
 
     def test_only_conclusive_negative_history_with_fixed_parser_is_reused(self):
         plan = {**self.plan, "goal": "opencode", "max_context": 32768}
@@ -778,6 +968,8 @@ class AdaptiveTests(unittest.TestCase):
             accepted = run_research(KVSession(), self.store, config, plan)
         self.assertIsNone(blocked["winner_kv_reason"])
         self.assertEqual(accepted["winner_kv_reason"], "confirmed_speed")
+        items = adaptive.describe_adaptive_result(accepted, self.store.results())["decision_items"]
+        self.assertIn("обоих замерах", next(item["headline"] for item in items if item["key"] == "kv"))
         self.assertEqual([step["config"]["kv_type"] for step in accepted["completed_steps"]
                           if step["stage"] == "confirmation"], ["f16", "q8_0"])
         self.assertEqual([step["config"]["kv_type"] for step in accepted["completed_steps"]
@@ -820,6 +1012,8 @@ class AdaptiveTests(unittest.TestCase):
         self.assertEqual(winner["config"]["kv_type"], "q8_0")
         self.assertIsNone(result["winner_kv_reason"])
         self.assertNotIn("ускорение полной задачи", result["winner_reason"])
+        items = adaptive.describe_adaptive_result(result, self.store.results())["decision_items"]
+        self.assertIn("не хватило памяти", next(item["headline"] for item in items if item["key"] == "kv"))
 
     def test_native_tool_call_required_and_checked(self):
         runtime = FixtureRuntime()
@@ -865,7 +1059,7 @@ class AdaptiveTests(unittest.TestCase):
                         self.close_connection = True
 
                 with ThreadingHTTPServer(("127.0.0.1", 0), RuntimeHandler) as server:
-                    thread = threading.Thread(target=server.serve_forever, daemon=True)
+                    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": .05}, daemon=True)
                     thread.start()
                     try:
                         runtime = LlamaCppBackend(f"http://127.0.0.1:{server.server_port}", 32768)
@@ -910,7 +1104,7 @@ class AdaptiveTests(unittest.TestCase):
                     self.wfile.write((json.dumps(part) + "\n").encode())
 
         with ThreadingHTTPServer(("127.0.0.1", 0), RuntimeHandler) as server:
-            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": .05}, daemon=True)
             thread.start()
             try:
                 runtime = OllamaBackend(f"http://127.0.0.1:{server.server_port}", 32768)

@@ -15,6 +15,11 @@
 
 ## Где искать реализацию
 
+Для лимитов ответа OpenCode сверяйте `connection_config` в
+[opencode.py](src/model_studio/integrations/opencode.py) и [описание окна](docs/OPENCODE.md).
+Клиенты с динамическим бюджетом получают фактическое окно модели, старые версии требуют запаса
+для истории. [test_studio_opencode.py](tests/test_studio_opencode.py) проверяет оба контракта при запуске.
+
 | Задача | Точки входа |
 |---|---|
 | Окно, ресурсы, QML, фоновые операции | [bootstrap.py](src/model_studio/bootstrap.py) → [Main.qml](src/model_studio/desktop/qml/Main.qml) → нужная страница. [Studio](src/model_studio/desktop/controllers.py) передаёт I/O в [Workers](src/model_studio/desktop/workers.py) и обрабатывает результаты через очередь. |
@@ -55,8 +60,15 @@ Qt-версия использует корневые `engine.py`, `llama_cpp.py
   а `persist_decision` использует отдельное доказательство инструментальной истории. При его отсутствии короткий
   замер даёт предварительный профиль. Сверяйте отдельно запрошенный максимум, подтверждённое сервером окно и
   фактически принятый полезный объём. `_history_window_plan` может использовать совместимые ряды для выбора
-  стартовой точки и медленной границы. Запуск с большим окном подтверждает готовность runtime с таким окном,
+  стартовой точки и медленной границы. Для каждого окна берётся медиана всех совместимых замеров
+  последней представленной серии. Для строки без идентификатора серии используется только её собственное время.
+  Тест `test_window_anchor_uses_all_matching_trials_from_the_latest_series` проверяет выброс и изоляцию серий.
+  Запуск с большим окном подтверждает готовность runtime с таким окном,
   а короткий сценарий проверяет только переданный объём входа.
+- **Ошибка при подборе окна.** В [adaptive.py](src/model_studio/benchmarks/adaptive.py) ветка
+  ошибок `_memory_pressure` использует `_allocation_failure`. Журнал запуска может содержать обычную
+  статистику памяти даже при ошибке контекста. В [test_studio_adaptive.py](tests/test_studio_adaptive.py)
+  проверены следующие запуски после несовпадения окна, сообщения сервера со статистикой памяти и OOM.
 - **Контролируемая пара KV.** `_kv_is_downgrade`, `_kv_time_gain` и `_kv_downgrade_reason` в
   [adaptive.py](src/model_studio/benchmarks/adaptive.py) сравнивают `f16`, `q8_0`, `q4_0` при равном фактическом окне
   и прочих настройках. Более компактный формат обосновывают измеренным преимуществом размещения либо выигрышем
@@ -73,18 +85,33 @@ Qt-версия использует корневые `engine.py`, `llama_cpp.py
   в каждом соответствующем ходе и выигрыш свыше 7,5% в обеих парах. В
   [prepare_result](src/model_studio/benchmarks/research.py) положительный `draft_n` отдельного хода подтверждает
   использование MTP даже при отсутствующем общем счётчике. `_mtp_control_pair` и `_mtp_time_assessment` в
-  [experiments.py](src/model_studio/desktop/experiments.py) используют сопоставимые строки и различают равное время
+  [decision.py](src/model_studio/benchmarks/decision.py) используют сопоставимые строки и различают равное время
   и неподтверждённое ускорение.
+- **Объяснение рекомендации.** Кнопка «Почему так?» открывает `decision_job_id` из `saved_goal_profiles`.
+  При повторном использовании `research_id` строки ведёт в исходную серию, где сравнения могли быть другими.
+  `describe_adaptive_result` → `decision_view` строит `decision_items` для экрана и отчёта только по шагам
+  выбранного задания. Сверяйте обе конфигурации, среду, артефакт и сценарий. Архивный повтор берите по
+  `confirmation_result_ids`, для старых заданий допустимы только явные собственные шаги повтора.
+  Тайм-аут не даёт времени завершения. См. `test_decision_view_separates_timeout_from_measured_cost_and_rejects_other_jobs`
+  и `test_decision_mtp_speed_requires_two_linked_repeats_with_matching_lengths` в [test_studio_adaptive.py](tests/test_studio_adaptive.py).
 - **Дедлайны и видимый ответ.** В [adaptive_workload.py](src/model_studio/benchmarks/adaptive_workload.py)
   `FIRST_USEFUL_SECONDS` и `TURN_SECONDS` ограничивают первый полезный результат и полный ход OpenCode
   30 и 75 секундами соответственно. `STARTUP_SECONDS` в [adaptive.py](src/model_studio/benchmarks/adaptive.py)
   задаёт отдельный предел ожидания запуска,
-  бюджет задания и ручная отмена действуют через lease. [InterruptibleReader](engine.py) проверяет отмену во время
+  бюджет задания и ручная отмена действуют через lease. Перед повтором `confirm_pair` оценивает полное время
+  каждого недостающего замера по исходному запуску финалиста. Тест `test_confirmation_budget_includes_startup_of_the_missing_finalist`
+  ловит запуск повтора, когда в бюджет помещается только сам сценарий. [InterruptibleReader](engine.py) проверяет отмену во время
   ожидания HTTP. `measure_tool_context` строит инструментальную историю через `/apply-template` и `/tokenize`,
   проверяет счётчики `/completion` и извлечение из видимого ответа. У закрывающего маркера рассуждений может
   быть пустой текстовый фрагмент, поэтому разбор учитывает и шаблон с открытым маркером, и ID контрольного токена.
   `answer_parser_version`, `reasoning_ended` и `final_answer_seen` помогают отличить проблему протокола от ошибки
   извлечения.
+- **Новый подбор и продолжение.** В [experiments.py](src/model_studio/desktop/experiments.py) передавайте
+  `skip_existing` из обоих режимов. Без флажка автоподбор не выбирает стартовое окно по старым сериям.
+  При продолжении сохраняйте право на проверенные шаги этого же задания. В `verify_tool_finalist` успешный
+  промежуточный объём истории ещё не завершает прерванную серию. Учитывайте прогноз ожидания следующего
+  объёма и проверяйте отмену после последнего замера. См. `test_resume_after_first_history_probe_measures_only_missing_sizes`
+  и `test_resume_with_reuse_observes_latency_of_saved_probe` в [test_studio_adaptive.py](tests/test_studio_adaptive.py).
 - **Повторное использование и чтение архива.** `_reuse` сверяет цель, методику, количество прогонов, модель,
   проектор, среду и точную конфигурацию. `matching_tool_context` связывает короткий замер с отдельным подходящим
   доказательством длинного ввода. `_matching_failed_tool_context` повторно использует только однозначную ошибку

@@ -1627,8 +1627,9 @@ class Studio(QObject):
         self.experiments.start()
 
     @Slot(str)
-    def selectHistoryModel(self, model_id):
-        self.experiments.select_history_model(model_id)
+    @Slot(str, str)
+    def selectHistoryModel(self, model_id, scope="model"):
+        self.experiments.select_history_model(model_id, scope)
 
     @Slot(str)
     def setExperimentScope(self, scope):

@@ -172,6 +172,11 @@ class EngineTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "оборвался"):
             self.fixture.client.generate("test", "text", 512, threading.Event())
 
+    def test_http_error_closes_response_and_keeps_detail(self):
+        with self.assertRaisesRegex(RuntimeError, "HTTP 404.*missing") as raised:
+            self.fixture.client.request("/missing")
+        self.assertTrue(raised.exception.__cause__.closed)
+
     def test_server_error_is_readable(self):
         self.fixture.mode = "http_error"
         with self.assertRaisesRegex(RuntimeError, "out of memory"):

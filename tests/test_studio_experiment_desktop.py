@@ -61,7 +61,9 @@ class ExperimentDesktopTests(unittest.TestCase):
         self.assertEqual(config.model_id, self.studio.selectedModel["id"])
         self.assertEqual(plan, {"mode": "adaptive", "goal": "documents", "budget_seconds": 600,
                                 "model_context_limit": 65536, "max_context": 32768,
-                                "runs": 1, "acknowledged_external": True})
+                                "runs": 1, "skip_existing": True, "acknowledged_external": True})
+        self.studio.setResearchOption("skip_existing", False)
+        self.assertFalse(self.studio.experiments.plan()[1]["skip_existing"])
 
     def test_late_preview_cannot_replace_newer_draft(self):
         self._model()
@@ -337,7 +339,10 @@ class ExperimentDesktopTests(unittest.TestCase):
         self.assertEqual((row["cold_ttft"], row["scenario_seconds"], row["decode_tps"]), (0.4, 9.0, 64.0))
 
     def test_mtp_control_pair_requires_unchanged_window_projector_environment_and_workload(self):
-        from model_studio.desktop.experiments import _mtp_control_pair
+        from model_studio.benchmarks.decision import decision_view
+
+        def control_pair(job, rows):
+            return decision_view({**job, "selection_policy": "opencode_interactive_v2"}, rows)["mtp_control_pair"]
 
         config = {"context": 32768, "managed": True, "mtp": False, "draft": 2, "mmproj": "projector.gguf"}
         winner = {"id": "off", "config": config, "effective_config": config, "status": "completed",
@@ -350,23 +355,23 @@ class ExperimentDesktopTests(unittest.TestCase):
         enabled = {**winner, "id": "on", "config": {**config, "mtp": True}, "effective_config": {**config, "mtp": True},
                    "summary": {"median_scenario_seconds": 11.5}, "scenario_seconds": 11.5, "decode_tps": 65.0}
         job = {"winner_result_id": "off", "completed_steps": [{"result_id": "off"}, {"result_id": "on"}]}
-        self.assertEqual(_mtp_control_pair(job, [winner, enabled]), [
+        self.assertEqual(control_pair(job, [winner, enabled]), [
             {"mtp": False, "draft": 2, "seconds": 10.1, "decode_tps": 50.0, "runs": 2},
             {"mtp": True, "draft": 2, "seconds": 11.5, "decode_tps": 65.0, "runs": 2}])
         repeat = {**winner, "id": "off-repeat"}
         job["completed_steps"].append({"result_id": repeat["id"], "stage": "confirmation"})
-        compared = _mtp_control_pair(job, [winner, enabled, repeat])
+        compared = control_pair(job, [winner, enabled, repeat])
         self.assertEqual(compared[0]["confirmation"], {"seconds": 10.1, "decode_tps": 50.0, "runs": 2})
         self.assertNotIn("confirmation", compared[1])
         job["completed_steps"][-1]["reused"] = True
-        self.assertNotIn("confirmation", _mtp_control_pair(job, [winner, enabled, repeat])[0])
+        self.assertNotIn("confirmation", control_pair(job, [winner, enabled, repeat])[0])
         for field, difference in (
             ("config", {"context": 65536}), ("effective_config", {"context": 65536}),
             ("artifact", {"projector": {"digest": "different"}}), ("environment", {"runtime_build": "different"}),
             ("workload", {"signature": "different"}),
         ):
             with self.subTest(field=field):
-                self.assertEqual(_mtp_control_pair(job, [winner, {**enabled, field: {**enabled[field], **difference}}]), [])
+                self.assertEqual(control_pair(job, [winner, {**enabled, field: {**enabled[field], **difference}}]), [])
 
     def test_window_candidate_projection_preserves_saved_winner_and_keeps_launchable_row(self):
         model = self._model()
@@ -394,7 +399,7 @@ class ExperimentDesktopTests(unittest.TestCase):
         self.assertNotIn("current_window_candidate", saved)
 
     def test_mtp_time_assessment_uses_practical_margin_and_requires_paired_confirmation(self):
-        from model_studio.desktop.experiments import _mtp_time_assessment
+        from model_studio.benchmarks.decision import _mtp_time_assessment
 
         for off, on in ((6.61, 6.78), (6.0, 8.0), (40.0, 43.0)):
             with self.subTest(off=off, on=on):

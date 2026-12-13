@@ -303,6 +303,15 @@ Item {
                                     }
                                 }
                                 StudioButton {
+                                    objectName: "explainLaunchProfileButton"
+                                    text: "Почему так?"
+                                    visible: !!profileCard.modelData.decision_job_id
+                                    subtle: true
+                                    Accessible.description: "Открыть сравнение настроек в результатах подбора OpenCode."
+                                    onClicked: host.openModelResults(bridge.selectedModel.id, profileCard.modelData.result_id,
+                                                                     profileCard.modelData.decision_job_id)
+                                }
+                                StudioButton {
                                     text: profileCard.modelData.exact_current ? "Профиль выбран" : "Применить профиль"
                                     enabled: !profileCard.modelData.exact_current && !bridge.busy
                                     Accessible.description: "Использовать эти настройки при следующем запуске модели."

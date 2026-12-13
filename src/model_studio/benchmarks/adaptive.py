@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import replace
 from datetime import datetime
 from math import ceil, isfinite
+import re
 from statistics import median
 import threading
 import time
@@ -71,13 +72,10 @@ def _positive_seconds(value):
     return value if type(value) in (float, int) and isfinite(value) and value > 0 else None
 
 
-def _timing_history(store, config, goal, runs):
-    if not config.model_id:
-        return []
+def _timing_history(rows, config, goal, runs):
     expected = DOCUMENT_METHOD if goal == "documents" else OPENCODE_METHOD if goal == "opencode" else f"{METHOD}:{goal}"
-    rows = store.results(config.model_id, limit=30)
     samples = []
-    for row in rows:
+    for row in rows[:30]:
         prior = row.get("config") or {}
         workload = row.get("workload") or {}
         if (workload.get("method") != expected or workload.get("runs_requested") != runs
@@ -231,23 +229,34 @@ def preview_adaptive(store, config, plan, *, inspect_history=True):
     runs = _integer(plan, "runs", 1, 1, 5)
     max_configs = (_integer(plan, "max_configs", None, 1, 32)
                    if plan.get("max_configs") is not None else None)
-    samples = _timing_history(store, config, goal, runs) if supported else []
-    long_samples = (_long_timing_history(store.results(config.model_id, limit=100), config)
-                    if "long_input" in stage_keys and config.model_id else [])
+    reuse = plan.get("skip_existing", True)
+    if type(reuse) is not bool:
+        raise ValueError("skip_existing must be boolean")
+    past = store.results(config.model_id, limit=120) if supported and config.model_id else []
+    samples = _timing_history(past, config, goal, runs)
+    long_samples = _long_timing_history(past[:100], config) if "long_input" in stage_keys else []
     long_seconds = _extrapolate_long(long_samples, PRACTICAL_INPUTS[0])
     source = ("По сохранённым замерам длинного ввода этой модели и этапам плана" if long_samples else
               "По сохранённым замерам этой модели и этапам плана" if samples else None)
     window = _default_window_plan(goal, baseline)
-    if goal == "opencode" and "context" in stage_keys and config.model_id and inspect_history:
-        past = store.results(config.model_id, limit=120)
-        if any((row.get("workload") or {}).get("method") == OPENCODE_METHOD and _winner_eligible(row)
-               for row in past):
-            window, _, _ = _history_window_plan(config, baseline, ceiling, past, runs, _artifact(store, config),
-                                             environment_snapshot(config))
+    reusable = []
+    if inspect_history and reuse and any(row.get("adaptive_goal") == goal and _winner_eligible(row) for row in past):
+        artifact, env = _artifact(store, config), environment_snapshot(config)
+        candidate = config
+        if goal == "opencode" and "context" in stage_keys:
+            window, _, candidate = _history_window_plan(config, baseline, ceiling, past, runs, artifact, env)
+        sizes = {baseline}
+        if "context" in stage_keys:
+            sizes.update(_expansion_sizes(baseline, ceiling))
+            if window["window_anchor_context"]:
+                sizes.update((window["window_anchor_context"], window["window_first_context"]))
+        reusable = [size for size in sorted(sizes)
+                    if _reuse(past, replace(candidate, context=size), goal, runs, artifact, env)]
     estimate_context = window["window_first_context"] or baseline
     estimate_ceiling = window["window_slow_bound_context"] or ceiling
     forecast = (_remaining_estimate(goal, runs, estimate_context, estimate_ceiling, stage_keys, samples, source=source,
                  budget=budget, limit=max_configs, long_seconds=long_seconds,
+                 reused=estimate_context in reusable, reusable_sizes=reusable,
                  anchored=window["window_source"] == "history") if supported else
                 {"estimate_min_seconds": None, "estimate_max_seconds": None, "estimate_source": None})
     displayed_stages = (["context", *(stage for stage in stage_keys if stage not in ("baseline", "context"))]
@@ -255,7 +264,7 @@ def preview_adaptive(store, config, plan, *, inspect_history=True):
     if goal == "opencode" and fixed:
         window["window_reason"] = "Окно задаёт внешний сервер. Проверяем его на сценарии OpenCode"
     return {"goal": goal, "budget_seconds": budget, "runs": runs, "supported": supported, **window,
-            "max_configs": max_configs, **forecast,
+            "max_configs": max_configs, "reusable_contexts": reusable, **forecast,
             "max_context": ceiling, "model_context_limit": known_limit or declared, "baseline_context": baseline,
             "history_probe_targets": list(PRACTICAL_INPUTS) if "long_input" in stage_keys else [],
             "first_useful_limit_seconds": FIRST_USEFUL_SECONDS if goal == "opencode" else None,
@@ -376,8 +385,9 @@ def _history_window_plan(config, baseline, ceiling, past, runs, artifact, env):
         durations = {}
         for size, trials in grouped.items():
             first = trials[0]
-            comparable = [row for row in trials if row.get("research_id") == first.get("research_id")][:2]
-            durations[size] = median(scenario_seconds(row) for row in comparable)
+            series = first.get("research_id")
+            durations[size] = (median(scenario_seconds(row) for row in trials if row.get("research_id") == series)
+                               if series else scenario_seconds(first))
         if not durations or (max(durations) == baseline and ceiling > baseline):
             continue
         fastest = min(durations.values())
@@ -478,6 +488,9 @@ def describe_adaptive_result(job, rows):
                 and _same_environment(row.get("environment") or {}, winner.get("environment") or {})):
             times[context] = scenario_seconds(row)
     view = {"context_comparison": [{"context": ctx, "seconds": seconds} for ctx, seconds in sorted(times.items())]}
+    if job.get("selection_policy") == "opencode_interactive_v2":
+        from .decision import decision_view
+        view.update(decision_view(job, rows))
     ceiling = (job.get("plan") or {}).get("resolved_max_context")
     if type(ceiling) is int and winner.get("model_id"):
         previous_windows = set()
@@ -554,9 +567,10 @@ def _rank(row, goal):
 
 def _allocation_failure(row):
     error = str(row.get("error", "")).casefold()
-    return any(indicator in error for indicator in (
-        "out of memory", "oom", "failed to allocate", "allocation failed", "unable to allocate",
-        "cannot allocate", "недостаточно памяти", "не удалось выделить память",
+    return bool(re.search(r"\boom\b", error)) or any(indicator in error for indicator in (
+        "out of memory", "out_of_memory", "not enough memory", "memoryerror", "bad_alloc",
+        "failed to allocate", "allocation failed", "unable to allocate", "cannot allocate",
+        "недостаточно памяти", "не хватает памяти", "не удалось выделить память",
     ))
 
 
@@ -564,8 +578,7 @@ def _memory_pressure(row):
     if row is None:
         return True
     if row.get("status") == "error":
-        message = str(row.get("error", "")).casefold()
-        return any(marker in message for marker in ("memory", "alloc", "oom", "памят", "контекст"))
+        return _allocation_failure(row)
     residency = row.get("adaptive_residency") or {}
     percent = residency.get("gpu_percent")
     return type(percent) in (float, int) and percent < 95
@@ -598,6 +611,7 @@ def _decode_advantage(reference, candidate, confirmations):
 
 
 def _kv_memory_advantage(compact, precise):
+    """Compare model placement: below 95% on GPU, require a gain of at least five percentage points."""
     compact = compact.get("adaptive_residency") or {}
     precise = precise.get("adaptive_residency") or {}
     compact_share, precise_share = compact.get("gpu_percent"), precise.get("gpu_percent")
@@ -746,7 +760,7 @@ def run_adaptive(session, store, config, plan, emit=None, cancel=None, *, save=T
     job = store.update_research(job["id"], {"status": "running", "goal": goal, "plan": saved_plan,
                                            "selection_policy": "opencode_interactive_v2" if goal == "opencode" else None,
                                            "window_policy": WINDOW_POLICY if goal == "opencode" else None,
-                                           "winner_result_id": None, "winner_reason": None,
+                                           "winner_result_id": None, "winner_reason": None, "confirmation_result_ids": {},
                                            "winner_scenario_seconds": None, "winner_tested_input_tokens": None,
                                            "winner_first_tool_seconds": None,
                                            "winner_first_tool_completed_seconds": None,
@@ -828,25 +842,20 @@ def run_adaptive(session, store, config, plan, emit=None, cancel=None, *, save=T
             source = (source or "По оставшимся этапам") + ". Этот замер взят из истории"
         context = candidate.context
         reusable_sizes = set()
-        planned_sizes = []
         if not windows_complete and (progress_phase or stage) in ("baseline", "context") and "context" in stages:
-            planned_sizes = list(_expansion_sizes(context, ceiling))
-            for size in planned_sizes:
+            for size in _expansion_sizes(context, ceiling):
                 if _reuse(history, replace(candidate, context=size), goal, runs, artifact, env):
                     reusable_sizes.add(size)
         if reusable_sizes:
             source = (source or "По оставшимся этапам") + ". Учтены совпадающие замеры для роста контекста"
         proven = bool(goal == "opencode" and any(_winner_eligible(row) and matching_tool_context(row, history)
                                                    for row in rows))
-        likely_stages = stages
-        if reused and len(reusable_sizes) == len(planned_sizes) and not stages & {"acceleration", "kv"}:
-            likely_stages = stages - {"placement"}
         if long_seconds is None and goal == "opencode" and not proven:
             measured = [row for row in rows if _winner_eligible(row)]
             if measured:
                 row = measured[-1]
                 long_seconds = probe_seconds(row, PRACTICAL_INPUTS[0])
-        return _remaining_estimate(goal, runs, baseline.context, window_estimate_ceiling, likely_stages, samples, source=source,
+        return _remaining_estimate(goal, runs, baseline.context, window_estimate_ceiling, stages, samples, source=source,
                                    budget=(deadline - time.monotonic()) if budget is not None else None,
                                    limit=max_configs - len(attempted) if max_configs is not None else None,
                                    stage=progress_phase or stage, candidate_context=context, completed=stage_counts,
@@ -860,7 +869,8 @@ def run_adaptive(session, store, config, plan, emit=None, cancel=None, *, save=T
             return lease.start(candidate, readiness_timeout=STARTUP_SECONDS)
         return lease.start(candidate)
 
-    def try_candidate(candidate, stage, reason=None, *, confirm=None, cache_base=None, cache_observed=None, allocation_only=False):
+    def try_candidate(candidate, stage, reason=None, *, confirm=None, estimate=None,
+                      cache_base=None, cache_observed=None, allocation_only=False):
         nonlocal job, end, touched_runtime, ceiling
         key = (candidate.context, candidate.mtp, candidate.draft if candidate.mtp else None,
                candidate.kv_type, candidate.gpu_layers, candidate.extra_args, confirm)
@@ -873,16 +883,15 @@ def run_adaptive(session, store, config, plan, emit=None, cancel=None, *, save=T
             end = "configuration_limit"
             return None
         row = (_reuse(history, candidate, goal, runs, artifact, env)
-               if not allocation_only and confirm is None and plan.get("skip_existing", True) is True else None)
+               if not allocation_only and confirm is None else None)
         reused = row is not None
-        estimate = None
-        if not reused and timings:
+        if not reused and timings and estimate is None:
             last_context, last_elapsed = timings[-1]
             scale = max(1.0, candidate.context / last_context) if goal == "documents" else 1.0
             estimate = last_elapsed * scale
-            if estimate > deadline - time.monotonic():
-                end = "budget_forecast"
-                return None
+        if not reused and estimate is not None and estimate > deadline - time.monotonic():
+            end = "budget_forecast"
+            return None
         reason = reason or STAGES[stage][1]
         _emit(emit, "research_progress", {"job_id": job["id"], "index": len(attempted) + 1,
                                          "total": max(total_steps, len(attempted) + 1), "stage": stage, "context": candidate.context,
@@ -902,7 +911,7 @@ def run_adaptive(session, store, config, plan, emit=None, cancel=None, *, save=T
                 resident = client.resident(runtime_model)
                 actual = resident.get("context_length")
                 if not effective_context_matches(candidate, actual):
-                    raise RuntimeError(f"Фактический контекст {actual!r} не соответствует запрошенному")
+                    raise RuntimeError(f"Фактический контекст {actual!r} не соответствует запрошенному {candidate.context}")
                 info = getattr(client, "model_info", {})
                 native = info.get("training_context_limit")
                 if type(native) is int and 0 < native < ceiling and (
@@ -1073,13 +1082,24 @@ def run_adaptive(session, store, config, plan, emit=None, cancel=None, *, save=T
             if matched:
                 confirmations[finalist["id"]] = matched
         missing = [row for row in finalists if row["id"] not in confirmations]
-        elapsed = timings[-1][1] if timings else max(scenario_seconds(row) for row in finalists)
         if (not missing or (not allow_archived_baselines and not timings and len(missing) == len(finalists))
-                or (max_configs is not None and len(attempted) + len(missing) > max_configs)
-                or elapsed * (len(missing) + .5) >= deadline - time.monotonic()):
+                or (max_configs is not None and len(attempted) + len(missing) > max_configs)):
             return
+        estimates = []
         for finalist in missing:
-            try_candidate(LaunchConfig.from_dict(finalist["config"]), "confirmation", reason, confirm=finalist["id"])
+            elapsed = _positive_seconds(finalist.get("adaptive_elapsed_seconds"))
+            if elapsed is None:
+                # Older results may only have scenario time. Include typical full-step
+                # time from this window when available; the scenario is a lower bound.
+                samples = [seconds for context, seconds in timings if context == finalist["config"]["context"]]
+                elapsed = max(scenario_seconds(finalist), median(samples) if samples else 0)
+            estimates.append(elapsed)
+        total = sum(estimates)
+        if total + .5 * total / len(estimates) >= deadline - time.monotonic():
+            return
+        for finalist, estimate in zip(missing, estimates):
+            try_candidate(LaunchConfig.from_dict(finalist["config"]), "confirmation", reason,
+                          confirm=finalist["id"], estimate=estimate)
             if end:
                 break
 
@@ -1176,7 +1196,7 @@ def run_adaptive(session, store, config, plan, emit=None, cancel=None, *, save=T
         path = list(_expansion_sizes(current.context, ceiling))
         if goal == "opencode":
             hints = set()
-            for row in past_rows:
+            for row in history:
                 size = _observed_window(row)
                 # History suggests a size to revisit. _reuse independently requires exact provenance.
                 if (row.get("model_id") == config.model_id and row.get("status") == "completed"
@@ -1329,7 +1349,7 @@ def run_adaptive(session, store, config, plan, emit=None, cancel=None, *, save=T
         else:
             from .recommendations import historical_mtp_draft
 
-            draft = historical_mtp_draft(reference, past_rows)
+            draft = historical_mtp_draft(reference, history)
             if draft is None:
                 baseline_trials = [row for row in rows if _winner_eligible(row)
                                    and row["config"]["context"] == baseline.context and row["config"]["mtp"]]
@@ -1371,6 +1391,9 @@ def run_adaptive(session, store, config, plan, emit=None, cancel=None, *, save=T
             return min(TURN_SECONDS, historical)
         return min(TURN_SECONDS, _long_estimate(row, 0, input_tokens))
 
+    def history_too_slow(proof, target):
+        return proof["first_useful_seconds"] * target / proof["accepted_tokens"] > FIRST_USEFUL_SECONDS
+
     def verify_tool_finalist():
         nonlocal long_reason, detail, tested_probe_profile
         if goal != "opencode":
@@ -1398,7 +1421,12 @@ def run_adaptive(session, store, config, plan, emit=None, cancel=None, *, save=T
             if existing:
                 tested_probe_profile = finalist["id"]
                 _emit(emit, "research_result", {"job_id": job["id"], "result": existing, "reused": True})
-                return
+                if not job_id or existing.get("research_id") != job_id:
+                    return
+                proof = existing["long_context"]
+                targets = [size for size in targets if size > proof["requested_input_tokens"]]
+                if not targets or history_too_slow(proof, targets[0]):
+                    return
             for target in targets:
                 if interruption() or len(long_attempts) >= LONG_PROBE_LIMIT:
                     break
@@ -1416,7 +1444,7 @@ def run_adaptive(session, store, config, plan, emit=None, cancel=None, *, save=T
                 tested_probe_profile = finalist["id"]
                 proof = evidence["long_context"]
                 next_target = next((size for size in targets if size > target), None)
-                if next_target and proof["first_useful_seconds"] * next_target / proof["accepted_tokens"] > FIRST_USEFUL_SECONDS:
+                if next_target and history_too_slow(proof, next_target):
                     detail = "Увеличение истории остановлено: по замеру следующая ступень не уложится в 30 с ожидания"
                     break
             if tested_probe_profile:
@@ -1500,6 +1528,7 @@ def run_adaptive(session, store, config, plan, emit=None, cancel=None, *, save=T
         fields = {}
         evidence = None
         if goal == "opencode":
+            fields["confirmation_result_ids"] = {key: repeat["id"] for key, repeat in confirmations.items()}
             capacity = next((row for row in rows if row["id"] == tested_probe_profile), None)
             if capacity is None and _winner_eligible(winner) and matching_tool_context(winner, history):
                 capacity = winner
@@ -1581,15 +1610,16 @@ def run_adaptive(session, store, config, plan, emit=None, cancel=None, *, save=T
                     artifact = _artifact(store, config)
                     env = environment_snapshot(config, getattr(session, "client", None))
                     past_rows = store.results(config.model_id)
-                    history = list(past_rows) if plan.get("skip_existing", True) else []
+                    history = (list(past_rows) if plan.get("skip_existing", True) else
+                               [row for row in past_rows if job_id and row.get("research_id") == job_id])
                     if goal == "opencode" and "context" in stages:
                         window, window_times, history_window_config = _history_window_plan(
-                            config, baseline.context, ceiling, past_rows, runs, artifact, env)
+                            config, baseline.context, ceiling, history, runs, artifact, env)
                         window_estimate_ceiling = window["window_slow_bound_context"] or ceiling
                         saved_plan.update(window)
                         job = store.update_research(job["id"], {"plan": saved_plan})
-                    historical_timings = _timing_history(store, config, goal, runs)
-                    long_samples = _long_timing_history(store.results(config.model_id, limit=100), config)
+                    historical_timings = _timing_history(past_rows, config, goal, runs)
+                    long_samples = _long_timing_history(past_rows[:100], config)
                     if job_id:
                         prior = previous.get("winner_result_id")
                         prior_row = next((row for row in history if row["id"] == prior), None)
@@ -1605,6 +1635,7 @@ def run_adaptive(session, store, config, plan, emit=None, cancel=None, *, save=T
                     repeat_finalists()
                     end = end or interruption()
                     verify_tool_finalist()
+                    end = end or interruption()
                     persist_decision()
                 finally:
                     finish_watch.set()

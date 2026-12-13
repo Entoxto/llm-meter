@@ -51,6 +51,9 @@ class FakeCore:
         self.cancelled = False
         self.measurement = {}
 
+    def refresh_status(self):
+        return dict(self.snapshot)
+
     def start(self, config):
         self.started.append(config)
         self.snapshot = {"status": "ready", "config": config.to_dict(), "session_id": "session-1",

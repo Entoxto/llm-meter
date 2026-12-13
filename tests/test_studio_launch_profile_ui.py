@@ -72,6 +72,22 @@ class LaunchProfileUiTests(unittest.TestCase):
         QTest.keyClick(self.window, Qt.Key.Key_Escape)
         QTest.qWait(70)
 
+    def test_why_profile_opens_the_deciding_job_without_applying_settings(self):
+        studio = self.studio
+        current = studio._config().to_dict()
+        studio._update(goalProfiles=[dict(key="opencode", title="Для OpenCode", available=True,
+                                          result_id="old", decision_job_id="new", context=131072,
+                                          decode_tps=53.1, exact_current=True)])
+        self.window.resize(1000, 680)
+        QTest.qWait(60)
+        self.click("explainLaunchProfileButton")
+        self.assertEqual(self.window.property("currentPage"), 3)
+        self.assertEqual(self.item("researchPage").property("view"), "results")
+        self.assertEqual(studio.experimentScope, "new")
+        self.assertEqual(studio.historyModelId, current["model_id"])
+        self.assertEqual(studio._config().to_dict(), current)
+        self.assertFalse(self.core.started)
+
     def test_stop_belongs_to_running_session_and_is_next_to_status(self):
         names = ("stopModelByStatus", "stopModelInStatusBar")
         for name in names:

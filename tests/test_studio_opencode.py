@@ -60,7 +60,7 @@ class OpenCodeTests(unittest.TestCase):
         self.assertEqual(config["providers"]["ollama"]["settings"]["baseURL"],
                          "http://127.0.0.1:11434/v1")
         self.assertEqual(config["providers"]["ollama"]["models"]["a/b:q4"]["limit"],
-                         {"context": 65536, "output": 4096})
+                         {"context": 65536, "output": 65536})
         self.assertEqual(config["permissions"], [
             {"action": "browser", "resource": "*", "effect": "deny"},
             {"action": "subagent", "resource": "*", "effect": "deny"},
@@ -203,6 +203,7 @@ class OpenCodeTests(unittest.TestCase):
             config = json.loads((config_root / "opencode" / "opencode.json").read_text(encoding="utf-8"))
             self.assertIn("-opencode.browser", config["plugins"])
             self.assertEqual(config["model"], {"providerID": "ollama", "model": "test"})
+            self.assertEqual(config["providers"]["ollama"]["models"]["test"]["limit"]["output"], 8192)
             self.assertEqual(list(Path(folder).iterdir()), [])
 
     def test_host_failure_disables_plugin_without_stopping_model(self):
@@ -210,7 +211,7 @@ class OpenCodeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder, \
              patch.dict(os.environ, {"MODEL_STUDIO_DATA_DIR": folder}), \
              patch.object(opencode, "executable", return_value=Path("C:/opencode.exe")), \
-             patch.object(opencode, "_major_version", return_value=2), \
+             patch.object(opencode, "_version", return_value=(2, 4)), \
              patch.object(opencode.subprocess, "run", return_value=Mock(returncode=0, stdout="--hostname --port")), \
              patch.object(opencode.subprocess, "Popen") as popen, \
              patch.object(opencode, "_web_url", return_value="http://127.0.0.1:65432"), \
@@ -238,7 +239,7 @@ class OpenCodeTests(unittest.TestCase):
              patch.dict(os.environ, {"MODEL_STUDIO_DATA_DIR": data}), \
              patch.object(opencode, "_owned_web", existing_web), \
              patch.object(opencode, "executable", return_value=Path("C:/opencode.exe")), \
-             patch.object(opencode, "_major_version", return_value=2), \
+             patch.object(opencode, "_version", return_value=(2, 4)), \
              patch.object(opencode.subprocess, "run", return_value=Mock(returncode=0, stdout="--standalone")), \
              patch.object(opencode.subprocess, "Popen", return_value=Mock(pid=321)) as popen, \
              patch.object(opencode.webbrowser, "open") as browser:
@@ -253,6 +254,8 @@ class OpenCodeTests(unittest.TestCase):
             config_path = Path(kwargs["env"]["XDG_CONFIG_HOME"]) / "opencode" / "opencode.json"
             config = json.loads(config_path.read_text(encoding="utf-8"))
             self.assertEqual(config["model"], {"providerID": "studio-local", "model": "fixture"})
+            self.assertEqual(config["providers"]["studio-local"]["models"]["fixture"]["limit"],
+                             {"context": 32768, "output": 32768})
             self.assertEqual(config["providers"]["studio-local"]["settings"]["baseURL"], "http://127.0.0.1:8081/v1")
             self.assertEqual(config["plugins"], ["-opencode.browser"])
             self.assertIn({"action": "subagent", "resource": "*", "effect": "deny"},
@@ -275,6 +278,7 @@ class OpenCodeTests(unittest.TestCase):
             self.assertNotIn("--standalone", args[0])
             config = json.loads(kwargs["env"]["OPENCODE_CONFIG_CONTENT"])
             self.assertEqual(config["model"], "studio-local/test")
+            self.assertEqual(config["provider"]["studio-local"]["models"]["test"]["limit"]["output"], 8192)
             self.assertIn("provider", config)
             self.assertEqual(config["permission"], {"task": "deny"})
 

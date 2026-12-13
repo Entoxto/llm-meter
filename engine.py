@@ -129,7 +129,8 @@ class Client:
                 body = response.read()
                 result = json.loads(body) if body.strip() else {}
         except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", errors="replace")
+            with exc:
+                detail = exc.read().decode("utf-8", errors="replace")
             raise RuntimeError(f"{self.label} HTTP {exc.code}: {detail}") from exc
         except (urllib.error.URLError, OSError) as exc:
             raise RuntimeError(f"Нет связи с {self.label} ({self.host}): {exc}") from exc

@@ -243,6 +243,7 @@ Item {
         if (view === "progress" && !running && !bridge.busy) showActiveResults()
     }
     function showResults(preferredId) {
+        viewport.contentItem.contentY = 0
         preferredResultId = preferredId || ""
         resultId = preferredResultId || winnerId || (results.some(row => row.id === resultId) ? resultId : String(val(results[0],"id","")))
         view = "results"
@@ -316,7 +317,7 @@ Item {
         ColumnLayout {
             id: body
             x: Theme.pagePadding
-            width: Math.max(page.view === "progress" || page.view === "results" || (page.view === "builder" && page.adaptive) ? 505 : 780,
+            width: Math.max(page.view === "plan" ? 780 : 505,
                             page.width - 2 * Theme.pagePadding - 12)
             spacing: 12
             Item { Layout.preferredHeight: 3 }
@@ -324,10 +325,9 @@ Item {
             ColumnLayout { spacing: 2
                 Text { text: page.view==="plan" ? "План измерений" : page.view==="results" ? "Результаты" : page.view==="progress" ? "Текущий тест" : "Подбор настроек"; color: Theme.text; font.pixelSize: 28; font.bold: true }
                 Text {
+                    visible: page.view === "plan" || page.view === "results"
                     text: page.view==="results" ? "Сравните конфигурации и выберите подходящую для запуска."
-                        : page.view==="plan" ? "Проверьте сочетания и источники результатов."
-                        : page.view==="progress" ? "Готовые замеры сохраняются автоматически."
-                        : "Подберите параметры под задачу или сравните свои варианты."
+                        : "Проверьте сочетания и источники результатов."
                     color: Theme.muted; font.pixelSize: 13; Layout.fillWidth: true; wrapMode: Text.WordWrap
                 }
             }
@@ -344,22 +344,35 @@ Item {
                     contentItem: Text { text: resultsTab.text; color: page.view==="results" ? Theme.text : Theme.muted; font.pixelSize: 14; font.bold: page.view==="results"; horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter }
                     background: Item { Rectangle { anchors.left: parent.left; anchors.right: parent.right; anchors.bottom: parent.bottom; height: 3; color: "#8e63ff"; visible: page.view==="results" } }
                 }
-                StudioButton { visible: page.running; text: "Текущий прогресс"; primary: page.view==="progress"; onClicked: page.view="progress" }
+                StudioButton { visible: page.running && page.view !== "progress"; text: "Текущий прогресс"; primary: page.view==="progress"; onClicked: page.view="progress" }
                 Item { Layout.fillWidth: true }
-                StudioButton { visible: page.view==="results" || page.running; text: "Задания"; iconName: "database"; onClicked: jobsDialog.open() }
+                StudioButton { objectName: "researchJobsButton"; visible: page.view !== "progress"; text: "Задания"; iconName: "database"; onClicked: jobsDialog.open() }
             }
             StudioCard { visible: page.view!=="progress" && page.view!=="results"; Layout.fillWidth: true; Layout.preferredHeight: 62
                 RowLayout { anchors.fill: parent; anchors.margins: 11; spacing: 12
-                    SearchSelect { Layout.preferredWidth: page.adaptive && page.view === "builder" ? 178 : 205; entries: (bridge.models || []).filter(model => model.available && model.testable !== false)
+                    SearchSelect { Layout.preferredWidth: Math.min(295, body.width * 0.34); entries: (bridge.models || []).filter(model => model.available && model.testable !== false)
                         selectedId: String(page.val(page.draft,"model_id",""))
                         placeholder: "Выберите модель"; iconName: "cube"
                         onSelected: id => bridge.selectResearchModel(id) }
-                    Rectangle { visible: page.view !== "results"; Layout.preferredWidth: 1; Layout.fillHeight: true; color: Theme.border }
-                    ColumnLayout { visible: page.view !== "results"; Layout.fillWidth: true; Layout.minimumWidth: 0; spacing: 2
-                        Text { text: "Общие условия:  "+page.val(page.val(page.draft,"config",{}),"runtime_name","Auto")+"  •  Рассуждение: "+page.val(page.val(page.draft,"config",{}),"reasoning","auto")+"  •  Изображения: "+(page.val(page.val(page.draft,"config",{}),"mmproj","") ? "вкл." : "выкл.")+"  •  GPU: "+(Number(page.val(page.val(page.draft,"config",{}),"gpu_layers",99))===99 ? "Auto" : page.val(page.val(page.draft,"config",{}),"gpu_layers",0)); color: Theme.text; font.pixelSize: 12; elide: Text.ElideRight; Layout.fillWidth: true }
-                        Text { text: "Условия одинаковы для всех вариантов."; color: Theme.faint; font.pixelSize: 11 }
+                    Rectangle { visible: body.width >= 610; Layout.preferredWidth: 1; Layout.fillHeight: true; color: Theme.border }
+                    ColumnLayout {
+                        readonly property var cfg: page.draft.config || ({})
+                        id: conditions
+                        Layout.fillWidth: true; Layout.minimumWidth: 0; spacing: 2
+                        Text {
+                            text: page.val(conditions.cfg, "runtime_name", "Авто")
+                            Layout.fillWidth: true; visible: body.width >= 610
+                            color: Theme.text; font.pixelSize: 13; elide: Text.ElideRight
+                        }
+                        Text {
+                            text: "Рассуждения " + ({auto: "авто", on: "вкл.", off: "выкл."}[conditions.cfg.reasoning] || "авто")
+                                + "  ·  " + (conditions.cfg.mmproj ? "С изображениями" : "Только текст")
+                                + "  ·  Слои GPU " + (Number(conditions.cfg.gpu_layers) === 99 ? "авто" : page.val(conditions.cfg, "gpu_layers", "авто"))
+                            visible: body.width >= 610; Layout.fillWidth: true
+                            color: Theme.muted; font.pixelSize: 12; elide: Text.ElideRight
+                        }
                     }
-                    StudioButton { visible: page.view !== "results"; text: "Условия"; iconName: "settings"; subtle: true; onClicked: conditionsDialog.open() }
+                    StudioButton { text: "Условия"; iconName: "settings"; subtle: true; onClicked: conditionsDialog.open() }
                 }
             }
             RowLayout {
@@ -368,7 +381,8 @@ Item {
                 StudioButton { text: "Ручной режим"; primary: !page.adaptive; onClicked: bridge.setResearchOption("mode", "manual") }
             }
             AdaptiveResearch { page: page; visible: page.view==="builder" && page.adaptive }
-            RowLayout { visible: page.view==="builder" && !page.adaptive; Layout.fillWidth: true; spacing: 12
+            GridLayout { id: manualGrid; visible: page.view==="builder" && !page.adaptive
+                Layout.fillWidth: true; columns: body.width < 750 ? 1 : 2; columnSpacing: 12; rowSpacing: 12
                 StudioCard { Layout.fillWidth: true; Layout.preferredWidth: 650; Layout.preferredHeight: Math.max(498,builderContent.implicitHeight+30)
                     ColumnLayout { id: builderContent; anchors.fill: parent; anchors.margins: 15; spacing: 7
                         Text { text: "Конструктор эксперимента"; color: Theme.text; font.pixelSize: 20; font.bold: true }
@@ -425,16 +439,16 @@ Item {
                         Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: Theme.border }
                         RowLayout { Layout.fillWidth: true
                             StudioIcon { name: "settings" }
-                            Text { text: "Условия измерения: "+page.val(page.draft,"runs",1)+" повтора"; color: Theme.muted; font.pixelSize: 11; Layout.fillWidth: true }
+                            Text { text: "Повторов на вариант: " + page.val(page.draft,"runs",1); color: Theme.muted; font.pixelSize: 11; Layout.fillWidth: true }
                             StudioButton { text: "Изменить"; subtle: true; buttonHeight: 29; onClicked: conditionsDialog.open() }
                         }
                     }
                 }
-                StudioCard { Layout.preferredWidth: 330; Layout.preferredHeight: 498
+                StudioCard { Layout.preferredWidth: body.width < 830 ? 302 : 330; Layout.fillWidth: manualGrid.columns === 1; Layout.preferredHeight: 498
                     ColumnLayout { anchors.fill: parent; anchors.margins: 15; spacing: 11
                         Text { text: "План исследования"; color: Theme.text; font.pixelSize: 19; font.bold: true }
-                        Text { text: page.ready ? page.val(page.preview,"total",0)+" конфигураций" : page.val(page.preview,"status","")==="error" ? "Проверьте параметры" : "Сверяем с историей…"; color: page.val(page.preview,"status","")==="error" ? Theme.red : "#a97cff"; font.pixelSize: 22; font.bold: true; Layout.fillWidth: true; wrapMode: Text.WordWrap }
-                        Text { text: page.arr(page.draft,"contexts").length+" контекста × "+page.arr(page.draft,"kv_types").length+" типа памяти × "+page.arr(page.draft,"mtp_variants").length+" MTP"; color: Theme.muted; font.pixelSize: 12; wrapMode: Text.WordWrap; Layout.fillWidth: true }
+                        Text { text: page.ready ? "Конфигураций: " + page.val(page.preview,"total",0) : page.val(page.preview,"status","")==="error" ? "Проверьте параметры" : "Сверяем с историей…"; color: page.val(page.preview,"status","")==="error" ? Theme.red : "#a97cff"; font.pixelSize: 22; font.bold: true; Layout.fillWidth: true; wrapMode: Text.WordWrap }
+                        Text { text: "Окна: " + page.arr(page.draft,"contexts").length + "  ·  Форматы KV: " + page.arr(page.draft,"kv_types").length + "  ·  MTP: " + page.arr(page.draft,"mtp_variants").length; color: Theme.muted; font.pixelSize: 12; wrapMode: Text.WordWrap; Layout.fillWidth: true }
                         Repeater { model: [{label:"Уже проверены",key:"known",icon:"check"},{label:"Нужно дополнить",key:"supplement",icon:"refresh"},{label:"Новые",key:"new",icon:"plus"}]
                             delegate: RowLayout { required property var modelData; Layout.fillWidth: true; spacing: 9
                                 StudioIcon { name: modelData.icon; width: 17; height: 17 }
@@ -444,14 +458,14 @@ Item {
                         }
                         Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: Theme.border }
                         Text { text: "Осталось выполнить"; color: Theme.muted; font.pixelSize: 12; font.bold: true }
-                        Text { text: page.val(page.preview,"speed_checks","—")+" агентских сценариев"; color: Theme.text; font.pixelSize: 12 }
-                        Text { text: page.val(page.preview,"long_checks","—")+" проверок длинного входа"; color: Theme.text; font.pixelSize: 12 }
+                        Text { text: "Агентских сценариев: " + page.val(page.preview,"speed_checks","—"); color: Theme.text; font.pixelSize: 12 }
+                        Text { text: "Проверок длинного входа: " + page.val(page.preview,"long_checks","—"); color: Theme.text; font.pixelSize: 12 }
                         StudioButton { text: "Посмотреть план →"; subtle: true; enabled: page.ready && page.planRows.length>0; onClicked: page.view="plan" }
                         Item { Layout.fillHeight: true }
                         ResearchCheck { text: "Использовать готовые результаты"; checked: page.val(page.draft,"skip_existing",true); onClicked: bridge.setResearchOption("skip_existing",checked) }
                         Text { visible: page.arr(page.preview,"warnings").length>0; text: page.arr(page.preview,"warnings").join("\n"); color: Theme.muted; font.pixelSize: 11; wrapMode: Text.WordWrap; Layout.fillWidth: true }
                         Text { text: page.ready ? "Готовые результаты сохраняются автоматически." : page.val(page.preview,"status","")==="error" ? page.val(page.preview,"error","Ошибка расчёта") : "Ожидайте расчёта плана перед запуском."; color: Theme.muted; font.pixelSize: 11; wrapMode: Text.WordWrap; Layout.fillWidth: true }
-                        StudioButton { objectName: "startExperimentButton"; Layout.fillWidth: true; text: !page.ready ? "План ещё не готов" : page.allKnown ? "Посмотреть результаты" : "Запустить "+page.val(page.preview,"checks_total",0)+" проверок"; iconName: page.allKnown ? "chart-bar" : "player-play"; primary: true; enabled: page.ready && !bridge.busy && (page.allKnown || Number(page.val(page.preview,"checks_total",0))>0); onClicked: page.start() }
+                        StudioButton { objectName: "startExperimentButton"; Layout.fillWidth: true; text: !page.ready ? "План ещё не готов" : page.allKnown ? "Посмотреть результаты" : "Запустить проверки (" + page.val(page.preview,"checks_total",0) + ")"; iconName: page.allKnown ? "chart-bar" : "player-play"; primary: true; enabled: page.ready && !bridge.busy && (page.allKnown || Number(page.val(page.preview,"checks_total",0))>0); onClicked: page.start() }
                     }
                 }
             }
@@ -500,7 +514,7 @@ Item {
                         Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: Theme.border }
                         Text { text: page.val(page.preview,"speed_checks",0)+" агентских сценариев  •  "+page.val(page.preview,"long_checks",0)+" проверок длинного входа"; color: Theme.muted; font.pixelSize: 12; wrapMode: Text.WordWrap; Layout.fillWidth: true }
                         Item { Layout.fillHeight: true }
-                        StudioButton { Layout.fillWidth: true; primary: true; enabled: page.ready && !bridge.busy; text: page.allKnown ? "Посмотреть результаты" : "Запустить "+page.val(page.preview,"checks_total",0)+" проверок"; iconName: "player-play"; onClicked: page.start() }
+                        StudioButton { Layout.fillWidth: true; primary: true; enabled: page.ready && !bridge.busy; text: page.allKnown ? "Посмотреть результаты" : "Запустить проверки (" + page.val(page.preview,"checks_total",0) + ")"; iconName: "player-play"; onClicked: page.start() }
                         StudioButton { Layout.fillWidth: true; text: "Вернуться к параметрам"; onClicked: page.view="builder" }
                     }
                 }
@@ -538,14 +552,26 @@ Item {
                             + (page.activeJob.budget_seconds ? "  ·  Лимит задания " + page.durationLabel(page.activeJob.budget_seconds) : "")
                         color: Theme.text; font.pixelSize: 13; Layout.fillWidth: true; wrapMode: Text.Wrap
                     }
-                    Text {
-                        text: "Завершённых замеров: " + page.arr(page.activeJob,"results").length
-                            + (page.activeJob.total && page.activeJob.scope !== "adaptive" ? " · максимум проверок: " + page.activeJob.total : "")
-                        color: Theme.muted
+                    RowLayout {
+                        id: progressSummary
+                        Layout.fillWidth: true; spacing: 16
+                        readonly property var finished: page.arr(page.activeJob, "results")
+                        readonly property int reused: finished.filter(row => row.reused).length
+                        readonly property var latest: finished.slice().reverse().find(row =>
+                            !row.reused && row.status === "completed" && row.decode_tps > 0) || ({})
+                        ResultMetric { label: "Новых результатов"; value: String(progressSummary.finished.length - progressSummary.reused) }
+                        ResultMetric { label: "Из истории"; value: String(progressSummary.reused) }
+                        ResultMetric {
+                            visible: !!progressSummary.latest.id
+                            label: "Последняя генерация · " + page.context(progressSummary.latest.context)
+                            value: page.host.metric(progressSummary.latest.decode_tps, " ток/с")
+                            explanation: "Скорость выдачи токенов в последнем завершённом замере без времени на чтение входа."
+                            Layout.preferredWidth: 210
+                        }
                     }
                     Text { visible: !!bridge.research.detail; text: bridge.research.detail || ""; color: Theme.text; font.pixelSize: 13 }
                     ProgressBar { Layout.fillWidth: true; indeterminate: !page.activeJob.total || page.activeJob.scope === "adaptive"; from: 0; to: 1; value: Math.max(0,Math.min(1,Number(page.val(bridge.research,"progress",0)))) }
-                    Text { text: "Завершённые замеры сохраняются автоматически. Остановленное задание можно продолжить из списка заданий."; color: Theme.muted; font.pixelSize: 13; wrapMode: Text.WordWrap; Layout.fillWidth: true }
+                    Text { text: "Замеры сохраняются автоматически. После остановки можно продолжить из раздела «Задания»."; color: Theme.muted; font.pixelSize: 13; wrapMode: Text.WordWrap; Layout.fillWidth: true }
                     RowLayout { StudioButton { text: "Промежуточные результаты"; iconName: "chart-bar"; enabled: page.arr(page.activeJob,"results").length > 0; onClicked: page.showActiveResults() } StudioButton { text: "Задания"; iconName: "database"; onClicked: jobsDialog.open() } Item { Layout.fillWidth: true } StudioButton { text: "Остановить"; danger: true; iconName: "x"; onClicked: stopDialog.open() } }
                 }
             }
@@ -633,6 +659,7 @@ Item {
                     readonly property int deepInput: page.selectedJob.deep_verified_input || 0
                     readonly property bool showDeepInput: deepInput > (verifiedHistory ? verifiedInput || 0 : 0)
                     readonly property bool previous: !!page.currentWindowCandidate.id
+                    readonly property var decisions: page.arr(page.selectedJob, "decision_items")
                     visible: !!page.adaptiveWinner.id && (!previous || page.resultDetails)
                     Layout.fillWidth: true
                     implicitHeight: choiceBody.implicitHeight + 28
@@ -706,6 +733,70 @@ Item {
                                 subtle: true; onClicked: page.resultDetails = !page.resultDetails
                             }
                         }
+                        ColumnLayout {
+                            objectName: "adaptiveDecisionSummary"
+                            visible: winnerCard.decisions.length > 0
+                            Layout.fillWidth: true; spacing: 9
+                            Rectangle { Layout.fillWidth: true; implicitHeight: 1; color: Theme.border }
+                            RowLayout {
+                                Layout.fillWidth: true; spacing: 12
+                                Text {
+                                    text: "Почему эти настройки"
+                                    font.bold: true; font.pixelSize: 16; color: Theme.text
+                                }
+                                Text {
+                                    text: "Короткая задача с инструментом"
+                                    color: Theme.muted; font.pixelSize: 12; Layout.fillWidth: true
+                                    horizontalAlignment: Text.AlignRight; wrapMode: Text.WordWrap
+                                }
+                            }
+                            Repeater {
+                                model: winnerCard.decisions
+                                delegate: RowLayout {
+                                    id: decision
+                                    required property var modelData
+                                    Layout.fillWidth: true; spacing: 12
+                                    RowLayout {
+                                        Layout.alignment: Qt.AlignTop
+                                        Layout.minimumWidth: 144; Layout.maximumWidth: 144
+                                        spacing: 4
+                                        Text {
+                                            text: decision.modelData.label
+                                            font.pixelSize: 13; font.bold: true; color: Theme.text
+                                            Layout.fillWidth: true; wrapMode: Text.WordWrap; textFormat: Text.PlainText
+                                        }
+                                        ParameterHelp {
+                                            title: decision.modelData.label
+                                            explanation: {
+                                                switch (decision.modelData.key) {
+                                                case "window":
+                                                    return "Окно задаёт, сколько текста помещается в сеанс. При близком времени задачи выбираем большее окно. Допуск — 2 с или 7,5% от меньшего времени, если это больше."
+                                                case "mtp":
+                                                    return "MTP предсказывает несколько токенов за шаг. При близком времени задачи выбираем MTP, если генерация быстрее более чем на 7,5% в двух замерах с сопоставимыми ответами."
+                                                case "kv":
+                                                    return "Кэш KV хранит данные о предыдущих токенах. Сжатие экономит память, но может снизить точность. Предпочитаем F16, пока нет заметного выигрыша во времени или размещении модели."
+                                                default:
+                                                    return "Кэш экспертов держит часть весов модели на GPU. Больший кэш может ускорить работу, но оставляет меньше видеопамяти для контекста."
+                                                }
+                                            }
+                                        }
+                                    }
+                                    ColumnLayout {
+                                        Layout.fillWidth: true; Layout.minimumWidth: 0; spacing: 2
+                                        Text {
+                                            text: decision.modelData.headline
+                                            color: Theme.text; font.pixelSize: 13
+                                            Layout.fillWidth: true; wrapMode: Text.WordWrap; textFormat: Text.PlainText
+                                        }
+                                        Text {
+                                            text: decision.modelData.detail; visible: !!text
+                                            color: Theme.muted; font.pixelSize: 12
+                                            Layout.fillWidth: true; wrapMode: Text.WordWrap; textFormat: Text.PlainText
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         Rectangle { visible: page.resultDetails; Layout.fillWidth: true; implicitHeight: 1; color: Theme.border }
                         ColumnLayout {
                             visible: page.resultDetails
@@ -741,7 +832,8 @@ Item {
                         }
                         Text {
                             visible: page.resultDetails
-                            text: "Почему выбран этот профиль"; color: Theme.text; font.bold: true
+                            text: winnerCard.decisions.length ? "Как проходил подбор" : "Почему выбран этот профиль"
+                            color: Theme.text; font.bold: true
                         }
                         ResultDetail {
                             visible: page.resultDetails && page.selectedJob.largest_observed_context > 0
@@ -1002,17 +1094,83 @@ Item {
         contentItem: Text { text: "Завершённые замеры останутся в истории. Задание можно продолжить позже."; color: Theme.text; wrapMode: Text.WordWrap }
         background: Rectangle { color: Theme.panel2; border.color: Theme.border; radius: 6 }
     }
-    Dialog { id: jobsDialog; title: "Задания исследования"; modal: true; anchors.centerIn: parent; width: Math.min(620,page.width-40); height: Math.min(460,page.height-40); standardButtons: Dialog.Close
-        background: Rectangle { color: Theme.panel2; border.color: Theme.border; radius: 6 }
-        contentItem: ListView { clip: true; model: bridge.experimentJobs || []
-            delegate: Rectangle { required property var modelData; width: ListView.view.width; height: 58; color: "transparent"; border.color: Theme.border
-                RowLayout { anchors.fill: parent; anchors.margins: 7
-                    ColumnLayout { Layout.fillWidth: true; spacing: 2
-                        Text { text: page.val(modelData,"created_at",page.val(modelData,"id","Задание")); color: Theme.text; font.pixelSize: 12 }
-                        Text { text: page.val(modelData,"status","")+"  •  "+page.val(page.val(modelData,"summary",{}),"completed",page.val(modelData,"completed",0))+"/"+page.val(page.val(modelData,"summary",{}),"total",page.val(modelData,"total",0))+(page.val(modelData,"errors_count",0)>0 ? "  •  ошибок: "+page.val(modelData,"errors_count",0) : ""); color: page.val(modelData,"errors_count",0)>0 ? Theme.red : Theme.muted; font.pixelSize: 11 }
+    Dialog {
+        id: jobsDialog
+        title: "Задания"
+        modal: true
+        anchors.centerIn: parent
+        width: Math.min(680, page.width - 40)
+        height: Math.min(480, page.height - 40)
+        background: Rectangle { color: Theme.panel; border.color: Theme.border; radius: 8 }
+        header: RowLayout {
+            Text {
+                Layout.leftMargin: 16; Layout.fillWidth: true; Layout.minimumWidth: 0
+                text: "Задания · " + page.val((page.bridge.models || []).find(m => m.id === page.bridge.historyModelId), "name", "Выбранная модель")
+                color: Theme.text; font.bold: true; font.pixelSize: 18; elide: Text.ElideRight
+            }
+            StudioButton { text: "Закрыть"; subtle: true; onClicked: jobsDialog.close() }
+        }
+        contentItem: ListView {
+            id: jobList
+            clip: true; spacing: 7
+            model: page.bridge.experimentJobs || []
+            ScrollBar.vertical: ScrollBar {}
+            Text {
+                anchors.centerIn: parent; visible: jobList.count === 0
+                text: "Для этой модели пока нет заданий."; color: Theme.muted
+            }
+            delegate: Rectangle {
+                id: jobItem
+                required property var modelData
+                readonly property var plan: modelData.plan || ({})
+                readonly property bool canResume: ["cancelled", "stopped", "interrupted", "failed"].includes(modelData.status)
+                readonly property string statusLabel: ({
+                    completed: modelData.partial ? "Частичный результат" : "Завершено",
+                    cancelled: "Остановлено", stopped: "Остановлено", interrupted: "Прервано",
+                    failed: "Ошибка", running: "Выполняется", pending: "В очереди"
+                })[modelData.status] || "Архив"
+                width: ListView.view.width - 12
+                height: row.implicitHeight + 24
+                color: Theme.panel2; border.color: Theme.border; radius: 6
+                RowLayout {
+                    id: row
+                    x: 12; y: 12; width: parent.width - 24; spacing: 8
+                    ColumnLayout {
+                        Layout.fillWidth: true; Layout.minimumWidth: 0; spacing: 4
+                        RowLayout {
+                            Text {
+                                text: jobItem.plan.mode === "adaptive"
+                                    ? ({opencode: "OpenCode", chat: "Чат", documents: "Длинный документ"})[jobItem.plan.goal] || "Автоподбор"
+                                    : jobItem.plan.scope === "experiment" ? "Эксперимент" : "Измерение"
+                                color: Theme.text; font.bold: true; font.pixelSize: 14
+                            }
+                            Text {
+                                text: jobItem.statusLabel
+                                color: jobItem.modelData.status === "failed" ? Theme.red
+                                    : jobItem.modelData.status === "completed" && !jobItem.modelData.partial ? Theme.green : Theme.muted
+                                font.pixelSize: 12
+                            }
+                        }
+                        Text {
+                            text: page.displayDate(jobItem.modelData.created_at)
+                                + "  ·  Шагов: " + (jobItem.modelData.completed_steps || []).length
+                                + (jobItem.modelData.errors_count ? "  ·  Ошибок: " + jobItem.modelData.errors_count : "")
+                            color: Theme.muted; font.pixelSize: 12; Layout.fillWidth: true; wrapMode: Text.Wrap
+                        }
                     }
-                    StudioButton { text: "Результаты"; buttonHeight: 28; onClicked: { bridge.setExperimentScope(page.val(modelData,"id","model")); page.showResults(); jobsDialog.close() } }
-                    StudioButton { visible: ["cancelled","stopped","interrupted","failed"].indexOf(page.val(modelData,"status",""))>=0; text: "Продолжить"; iconName: "refresh"; buttonHeight: 28; onClicked: { bridge.resumeResearch(page.val(modelData,"id","")); jobsDialog.close() } }
+                    StudioButton {
+                        text: "Результаты"; buttonHeight: 32
+                        onClicked: {
+                            page.bridge.setExperimentScope(jobItem.modelData.id)
+                            page.showResults()
+                            jobsDialog.close()
+                        }
+                    }
+                    StudioButton {
+                        visible: jobItem.canResume; enabled: !page.bridge.busy; primary: true
+                        text: "Продолжить"; iconName: "refresh"; buttonHeight: 32
+                        onClicked: { page.bridge.resumeResearch(jobItem.modelData.id); jobsDialog.close() }
+                    }
                 }
             }
         }

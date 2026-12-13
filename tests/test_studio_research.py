@@ -702,10 +702,12 @@ class ResearchTests(unittest.TestCase):
                "summary": {"median_scenario_seconds": 9}, "goal_evidence": {"validated": True}}
         for policy, method in (("opencode_long_first_v1", f"{legacy}:opencode"),
                                ("opencode_interactive_v2", OPENCODE_METHOD)):
-            job = {"goal": "opencode", "selection_policy": policy, "winner_result_id": "w"}
-            measured = {**row, "workload": {"method": method, "signature": "sig"}}
+            job = {"id": "decision", "goal": "opencode", "selection_policy": policy, "winner_result_id": "w",
+                   "plan": {"mode": "adaptive", "goal": "opencode"}}
+            measured = {**row, "research_id": "original", "workload": {"method": method, "signature": "sig"}}
             cards = saved_goal_profiles([measured], [job], cfg, env)
             self.assertEqual([card["result_id"] for card in cards], ["w"])
+            self.assertEqual(cards[0].get("decision_job_id"), "decision" if method == OPENCODE_METHOD else None)
             self.assertIsNone(cards[0]["tested_input"])
 
     def test_quick_result_evidence_can_yield_speed_recommendation(self):

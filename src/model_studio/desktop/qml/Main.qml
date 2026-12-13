@@ -72,8 +72,9 @@ ApplicationWindow {
         modelNameField.text = model.alias || model.name
         renameDialog.open()
     }
-    function openModelResults(modelId, resultId) {
-        bridge.selectHistoryModel(modelId)
+    function openModelResults(modelId, resultId, decisionJobId) {
+        bridge.selectHistoryModel(modelId, decisionJobId || "model")
+        researchPage.resultDetails = false
         researchPage.showResults(resultId)
         navigate(3)
     }

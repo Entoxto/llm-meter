@@ -157,10 +157,12 @@ def _session_details(session: dict) -> tuple[str, str, int]:
     return model, host if host.endswith("/v1") else host + "/v1", context
 
 
-def connection_config(session: dict, major: int = 2, *, allow_subagents: bool = False) -> dict:
+def connection_config(session: dict, major: int = 2, *, minor: int = 1, allow_subagents: bool = False) -> dict:
     model, base_url, context = _session_details(session)
     name = session.get("model_name") or session.get("model") or model
-    output = max(1, min(4096, context // 4))
+    # From 2.1 OpenCode fits each request to the space left after its input.
+    # Older clients subtract the advertised output from the history budget.
+    output = context if (major, minor) >= (2, 1) else max(1, context // 4)
     if major < 2:
         config = {"$schema": "https://opencode.ai/config.json",
                 "model": "studio-local/" + model,
@@ -279,7 +281,7 @@ def _include_project_model_aliases(config: dict, folder: Path) -> None:
         config["providers"]["local"] = {**provider, "models": aliases}
 
 
-def _major_version(binary: Path) -> int:
+def _version(binary: Path) -> tuple[int, int]:
     try:
         result = subprocess.run([str(binary), "--version"], capture_output=True,
                                 text=True, encoding="utf-8", errors="replace", timeout=10,
@@ -289,10 +291,10 @@ def _major_version(binary: Path) -> int:
             raise RuntimeError("Выбранный OpenCode несовместим с этой версией Windows. "
                                "Проверьте путь к исполняемому файлу в настройках.") from exc
         raise
-    match = re.search(r"\bv?(\d+)\.\d+\.\d+\b", result.stdout)
+    match = re.search(r"\bv?(\d+)\.(\d+)\.\d+\b", result.stdout)
     if result.returncode or not match:
         raise RuntimeError("Не удалось определить версию установленного OpenCode.")
-    return int(match.group(1))
+    return int(match.group(1)), int(match.group(2))
 
 
 def _write_v2_config(config: dict) -> Path:
@@ -391,8 +393,8 @@ def _launch(project: str, session: dict, configured: str, mode: str, *, allow_su
     if not folder.is_dir():
         raise ValueError("Папка проекта больше не существует. Выберите её заново.")
     binary = executable(configured)
-    major = _major_version(binary)
-    config = connection_config(session, major, allow_subagents=allow_subagents)
+    major, minor = _version(binary)
+    config = connection_config(session, major, minor=minor, allow_subagents=allow_subagents)
     if major >= 2:
         _include_project_model_aliases(config, folder)
     host_available = major >= 2 and mode == "web" and browser_host.available()

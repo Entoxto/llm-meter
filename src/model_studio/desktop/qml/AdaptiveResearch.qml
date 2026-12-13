@@ -1,5 +1,5 @@
+pragma ComponentBehavior: Bound
 import QtQuick
-import QtQuick.Controls
 import QtQuick.Layouts
 import "."
 
@@ -12,67 +12,134 @@ StudioCard {
     implicitHeight: body.implicitHeight + 36
     Layout.fillWidth: true
 
+    readonly property bool ready: page.ready && preview.supported !== false
+    readonly property bool reuse: draft.skip_existing !== false
+    readonly property var matches: page.arr(preview, "reusable_contexts")
+
+    component PlanMetric: ColumnLayout {
+        required property string label
+        required property string value
+        property string help: ""
+        id: metric
+        Layout.fillWidth: true
+        Layout.minimumWidth: 0
+        Layout.alignment: Qt.AlignTop
+        spacing: 1
+        RowLayout {
+            spacing: 4
+            Text { text: metric.label; color: Theme.muted; font.pixelSize: 13 }
+            ParameterHelp { visible: !!metric.help; title: metric.label; explanation: metric.help }
+        }
+        Text {
+            text: metric.value; color: Theme.text; font.pixelSize: 18; font.bold: true
+            Layout.fillWidth: true; wrapMode: Text.WordWrap
+        }
+    }
+
     ColumnLayout {
         id: body
-        width: parent.width - 36; x: 18; y: 18; spacing: 14
-        Text {
-            text: card.draft.goal === "chat" ? "Скорость ответа в чате" : card.draft.goal === "documents"
-                ? "Чтение длинного документа" : "Подбор для работы в OpenCode"
-            font.pixelSize: 20; font.bold: true; color: Theme.text
+        width: parent.width - 36; x: 18; y: 18; spacing: 12
+        RowLayout {
+            Layout.fillWidth: true
+            spacing: 8
+            Repeater {
+                model: [{label: "OpenCode", key: "opencode"}, {label: "Чат", key: "chat"},
+                        {label: "Длинный документ", key: "documents"}]
+                delegate: StudioButton {
+                    id: goalButton
+                    required property var modelData
+                    objectName: "adaptiveGoal_" + modelData.key
+                    text: modelData.label
+                    checked: card.draft.goal === modelData.key
+                    Accessible.role: Accessible.RadioButton
+                    Accessible.checked: checked
+                    onClicked: if (!checked) card.page.bridge.setResearchOption("goal", modelData.key)
+                    background: Rectangle {
+                        radius: 6
+                        color: goalButton.checked ? Theme.violet2 : goalButton.hovered ? Theme.panel2 : "transparent"
+                        border.color: goalButton.visualFocus ? Theme.text : goalButton.checked ? "#947bff" : Theme.border
+                    }
+                }
+            }
         }
         Text {
             text: card.draft.goal === "chat"
-                ? "Студия измерит задержку до первого ответа и время ответа целиком. Если результаты близки, повторит сравнение."
+                ? "Сравним время до первого слова и скорость ответа. Близкие результаты проверим повторно."
                 : card.draft.goal === "documents"
-                  ? "Студия найдёт самое большое окно, которое открывает среда, и проверит поиск фактов в начале, середине и конце длинного документа."
-                  : "Студия подберёт один профиль для OpenCode."
-                    + ((card.draft.config || {}).backend === "llama.cpp" ? " Проверит, сколько ждать начала вызова инструмента на растущей истории и начала ответа после инструмента." : " В этой среде доступна проверка на короткой истории.")
-            Layout.fillWidth: true; wrapMode: Text.Wrap; color: Theme.text
+                  ? "Найдём самое большое окно, в котором модель находит факты в начале, середине и конце документа."
+                  : (card.draft.config || {}).backend === "llama.cpp"
+                    ? "Сравним скорость работы с инструментами и проверим, как модель находит факты в длинной истории."
+                    : "Проверим, как быстро модель вызывает инструмент и отвечает после получения результата."
+            Layout.fillWidth: true; wrapMode: Text.WordWrap; color: Theme.muted; font.pixelSize: 14
         }
-        Text {
-            visible: card.draft.goal !== "chat" && (card.draft.config || {}).backend === "llama.cpp" && card.preview.supported !== false
-            text: "Большие входы обрабатываются дольше. Проверка длинной истории входит в общий ориентир по времени."
-            Layout.fillWidth: true; wrapMode: Text.WordWrap; color: Theme.muted
-        }
-        Text {
-            visible: card.draft.goal === "opencode" && card.page.ready && card.preview.supported !== false
-            text: card.preview.window_reason
-                || "Стартовое окно: " + card.page.context(card.preview.window_first_context || card.preview.baseline_context) + "."
-            Layout.fillWidth: true; wrapMode: Text.WordWrap; color: Theme.text
-        }
-        RowLayout {
-            visible: card.page.ready && card.preview.supported !== false
-            Text {
-                objectName: "adaptiveTimeEstimate"
-                text: card.preview.estimate_max_seconds > 0 ? "Ориентир по времени · " + card.page.estimateRange(card.preview)
-                    : "Время уточнится при запуске"
-                font.pixelSize: 15; font.bold: true; color: Theme.text
+        Rectangle {
+            visible: card.ready
+            Layout.fillWidth: true; implicitHeight: metrics.implicitHeight + 20
+            radius: 6; color: Theme.panel2
+            RowLayout {
+                id: metrics
+                x: 14; y: 10; width: parent.width - 28; spacing: 12
+                PlanMetric {
+                    objectName: "adaptiveTimeEstimate"
+                    label: "Оценка времени"
+                    value: card.preview.estimate_max_seconds > 0 ? card.page.estimateRange(card.preview)
+                        : card.matches.length ? "По истории" : "Уточняется"
+                    help: card.preview.estimate_source || ""
+                    Layout.preferredWidth: 210
+                }
+                PlanMetric {
+                    label: card.draft.goal === "chat" ? "Окно чата" : "Первое окно"
+                    value: card.page.context(card.preview.window_first_context || card.preview.baseline_context)
+                    help: card.preview.window_reason || "Размер контекста при первой проверке."
+                    Layout.preferredWidth: 155
+                }
+                PlanMetric {
+                    visible: card.draft.goal !== "chat"
+                    label: "Предел поиска"
+                    value: card.page.context(card.preview.max_context)
+                    help: "Верхняя граница подбора. Объём текста, который модель действительно обработала, появится в результатах."
+                    Layout.preferredWidth: 155
+                }
             }
-            ParameterHelp { title: "Оценка времени"; explanation: card.preview.estimate_source || "Оценка уточняется по мере выполнения проверок." }
         }
         Text {
             text: card.preview.error || card.preview.supported_reason || (card.preview.status === "pending" ? "Оцениваем время подбора…" : "")
             visible: !!text; Layout.fillWidth: true; wrapMode: Text.Wrap; color: card.preview.error ? Theme.red : Theme.muted
         }
-        RowLayout { spacing: 8; Layout.fillWidth: true
-            StudioButton { objectName: "startAdaptiveButton"; text: "Начать подбор"; iconName: "player-play"; primary: true
-                enabled: card.page.ready && card.preview.supported !== false && !card.page.bridge.busy && (!cap.text || cap.acceptableInput)
-                onClicked: card.page.start() }
-            StudioButton { text: card.details ? "Свернуть" : "План и другие сценарии"; subtle: true; onClicked: card.details = !card.details }
+        ColumnLayout {
+            Layout.fillWidth: true; spacing: 1
+            ResearchCheck {
+                objectName: "adaptiveReuseCheck"
+                text: "Использовать готовые замеры"
+                checked: card.reuse
+                onClicked: card.page.bridge.setResearchOption("skip_existing", checked)
+            }
+            Text {
+                visible: card.ready
+                text: !card.reuse ? "Все выбранные варианты проверим заново."
+                    : card.matches.length ? "Совпадения в истории: " + card.matches.map(n => card.page.context(n)).join(", ")
+                        + ". Выполним только недостающие проверки."
+                    : "Совпадений среди последних замеров нет. Перед запуском сверим весь архив."
+                color: card.reuse && card.matches.length ? Theme.green : Theme.muted
+                Layout.fillWidth: true; Layout.leftMargin: 31; wrapMode: Text.WordWrap; font.pixelSize: 12
+            }
+        }
+        RowLayout {
+            Layout.fillWidth: true
+            StudioButton {
+                objectName: "startAdaptiveButton"
+                text: card.reuse ? "Начать подбор" : "Подобрать заново"
+                iconName: "player-play"; primary: true
+                enabled: card.ready && !card.page.bridge.busy && (!cap.text || cap.acceptableInput)
+                onClicked: card.page.start()
+            }
+            StudioButton {
+                text: card.details ? "Скрыть план" : "План и ограничения"
+                subtle: true; onClicked: card.details = !card.details
+            }
         }
         ColumnLayout { visible: card.details; Layout.fillWidth: true; spacing: 9
             Rectangle { Layout.fillWidth: true; implicitHeight: 1; color: Theme.border }
-            RowLayout {
-                Text { text: "Сценарий"; color: Theme.text }
-                ComboBox {
-                    objectName: "adaptiveGoalSelect"; Accessible.name: "Сценарий подбора"
-                    model: [{text: "Работа в OpenCode", key: "opencode"}, {text: "Только чат", key: "chat"},
-                            {text: "Только длинный документ", key: "documents"}]
-                    textRole: "text"; valueRole: "key"
-                    currentIndex: card.draft.goal === "chat" ? 1 : card.draft.goal === "documents" ? 2 : 0
-                    onActivated: card.page.bridge.setResearchOption("goal", currentValue)
-                }
-            }
             Text {
                 visible: card.page.ready
                 text: card.draft.goal === "chat" ? "Стартовое окно " + card.page.context(card.preview.baseline_context)

@@ -27,89 +27,6 @@ def research_input(value):
     return value
 
 
-def _mtp_control_pair(job, rows):
-    """Show direct MTP evidence scoped to the saved winner and this job's measurements."""
-    from model_studio.benchmarks.adaptive import _same_environment, _same_mtp_pair, _settings, _winner_eligible
-
-    winner = next((row for row in rows if row["id"] == job.get("winner_result_id")), {})
-    config = winner.get("config") or {}
-    effective = winner.get("effective_config") or {}
-    artifact = winner.get("artifact") or {}
-    workload = winner.get("workload") or {}
-    if (not _winner_eligible(winner) or config.get("managed") is not True
-            or type(config.get("mtp")) is not bool or not workload.get("signature")
-            or not artifact.get("identity_verified") or not artifact.get("digest")
-            or type(effective.get("context")) is not int):
-        return []
-
-    def comparable(row):
-        return (_winner_eligible(row) and row.get("adaptive_goal") == winner.get("adaptive_goal")
-                and row.get("artifact") == artifact and row.get("workload") == workload
-                and _same_environment(row.get("environment") or {}, winner.get("environment") or {}))
-
-    steps = job.get("completed_steps") or []
-    step_ids = {step.get("result_id") for step in steps if step.get("stage") != "confirmation"}
-    paired = []
-    for row in rows:
-        other = row.get("config") or {}
-        actual = row.get("effective_config") or {}
-        if (row["id"] not in step_ids or not comparable(row)
-                or type(other.get("mtp")) is not bool or other["mtp"] == config["mtp"]
-                or not _same_mtp_pair(winner, row)
-                or actual.get("mtp") != other["mtp"] or effective.get("mtp") != config["mtp"]
-                or not _same_mtp_pair({"config": effective}, {"config": actual})):
-            continue
-        if other["mtp"] and actual.get("draft") != other.get("draft"):
-            continue
-        if config["mtp"] and effective.get("draft") != config.get("draft"):
-            continue
-        paired.append(row)
-    if not paired:
-        return []
-
-    alternative = min(paired, key=lambda row: row["scenario_seconds"])
-    by_id = {row["id"]: row for row in rows}
-    repeats = [by_id[step["result_id"]] for step in reversed(steps)
-               if step.get("stage") == "confirmation" and not step.get("reused") and step.get("result_id") in by_id]
-
-    def metrics(row):
-        return {"seconds": row["scenario_seconds"], "decode_tps": row.get("decode_tps"),
-                "runs": len(row.get("runs") or []) or None}
-
-    pair = []
-    for row in sorted((winner, alternative), key=lambda row: row["config"]["mtp"]):
-        sample = {"mtp": row["config"]["mtp"], "draft": row["config"].get("draft"), **metrics(row)}
-        repeat = next((repeat for repeat in repeats
-                       if repeat["id"] != row["id"] and comparable(repeat)
-                       and _settings(repeat.get("config") or {}) == _settings(row["config"])
-                       and _settings(repeat.get("effective_config") or {}) == _settings(row["effective_config"])), None)
-        if repeat:
-            sample["confirmation"] = metrics(repeat)
-        pair.append(sample)
-    return pair
-
-
-def _mtp_time_assessment(pair):
-    from model_studio.benchmarks.adaptive import _opencode_time_tied
-
-    if len(pair) != 2:
-        return ""
-    off, on = pair
-    measured_tied = _opencode_time_tied(off["seconds"], on["seconds"])
-    off_repeat, on_repeat = off.get("confirmation"), on.get("confirmation")
-    if not off_repeat or not on_repeat:
-        return "tied" if measured_tied else "unconfirmed"
-    repeated_tied = _opencode_time_tied(off_repeat["seconds"], on_repeat["seconds"])
-    if measured_tied and repeated_tied:
-        return "tied"
-    if measured_tied or repeated_tied:
-        return "unconfirmed"
-    off_faster = off["seconds"] < on["seconds"]
-    if off_faster != (off_repeat["seconds"] < on_repeat["seconds"]):
-        return "unconfirmed"
-    return "off_faster" if off_faster else "on_faster"
-
-
 class ExperimentPresentation:
     def __init__(self, studio):
         self.studio = studio
@@ -254,7 +171,7 @@ class ExperimentPresentation:
         config = LaunchConfig.from_dict(d["config"])
         if d["mode"] == "adaptive":
             return config, {key: d[key] for key in ("mode", "goal", "budget_seconds", "max_context",
-                            "model_context_limit", "runs") if d.get(key) is not None} | {"acknowledged_external": True}
+                            "model_context_limit", "runs", "skip_existing") if d.get(key) is not None} | {"acknowledged_external": True}
         plan = {k: d[k] for k in ("contexts", "kv_types", "mtp_variants", "checks", "runs", "skip_existing")}
         plan.update(scope="experiment", acknowledged_external=True)
         return config, plan
@@ -320,11 +237,11 @@ class ExperimentPresentation:
         else:
             self.studio._update(research=job)
 
-    def select_history_model(self, model_id):
+    def select_history_model(self, model_id, scope="model"):
         if not any(model["id"] == model_id for model in self.studio.models):
             return
         self.studio._update(historyModelId=model_id, experimentResults=[], experimentJobs=[],
-                           experimentScope="model", selectedResult={}, experimentVerdict={})
+                           experimentScope=scope, selectedResult={}, experimentVerdict={})
         self.load_results()
 
     def set_scope(self, scope):
@@ -339,7 +256,9 @@ class ExperimentPresentation:
         models = deepcopy(s.models)
         def load():
             from model_studio.benchmarks.experiment import compose_evidence
-            rows = [s._result_view(r, models, include_report=False) for r in s.store.results()]
+            # Imported records can match the selected model by path or tag.
+            rows = [s._result_view(r, models, include_report=False) for r in s.store.results()
+                    if r.get("model_id") == model_id or r.get("legacy_source")]
             rows = [r for r in rows if (r.get("display_model_id") or r.get("model_id")) == model_id]
             jobs = [j for j in s.store.research_jobs() if (j.get("plan", {}).get("base_config") or {}).get("model_id") == model_id]
             from model_studio.benchmarks.deep_session_run import deep_session_supported, deep_session_summary
@@ -354,9 +273,6 @@ class ExperimentPresentation:
                         if winner:
                             job["deep_session_supported"] = deep_session_supported(winner)
                             job.update(deep_session_summary(winner, rows))
-                    if job.get("selection_policy") == "opencode_interactive_v2":
-                        pair = _mtp_control_pair(job, rows)
-                        job.update(mtp_control_pair=pair, mtp_time_assessment=_mtp_time_assessment(pair))
                 if job.get("plan", {}).get("scope") == "experiment":
                     by_id = {r["id"]: r for r in rows}
                     projected = []
@@ -496,7 +412,8 @@ class ExperimentPresentation:
                 draft[key] = plan[key]
         draft["mode"] = "adaptive" if plan.get("mode") == "adaptive" else "manual"
         if draft["mode"] == "adaptive":
-            draft.update(goal=plan.get("goal", "chat"), max_context=plan.get("max_context"))
+            draft.update(goal=plan.get("goal", "chat"), max_context=plan.get("max_context"),
+                         skip_existing=plan.get("skip_existing", True))
         elif plan.get("scope") != "experiment":
             draft.update(contexts=plan.get("contexts", [config["context"]]), kv_types=[config.get("kv_type", "f16")],
                          mtp_variants=[config.get("draft", 2) if config.get("mtp") else 0])

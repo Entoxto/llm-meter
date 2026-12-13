@@ -177,6 +177,10 @@ def saved_goal_profiles(rows, jobs, config, environment):
             reason = "Профиль выбран по сохранённым замерам с учётом размера окна и практически значимой разницы во времени. Полезный объём истории ещё предстоит подтвердить."
         card = _card(goal, reason, row, config)
         if goal == "opencode":
+            # A reused winner can originate in a different study from the decision.
+            if (method == OPENCODE_METHOD and not candidate and job.get("status") != "running"
+                    and (job.get("plan") or {}).get("mode") == "adaptive" and job.get("id")):
+                card["decision_job_id"] = job["id"]
             card["first_tool_seconds"] = (row.get("goal_evidence") or {}).get("first_tool_seconds")
             proof_id = job.get("winner_long_context_result_id")
             sources = [by_id[proof_id]] if proof_id in by_id else []

@@ -337,6 +337,12 @@ def experiment_report_text(results: list[dict], title: str, research: dict) -> s
                              + ("вкл." if config.get("mmproj") else "выкл."))
             if job.get("largest_observed_context"):
                 lines.append(f"Наибольшее открытое окно · {job['largest_observed_context']} токенов")
+            if job.get("decision_items"):
+                lines.append("Почему эти настройки · короткая задача с инструментом")
+                for item in job["decision_items"]:
+                    lines.append(f"{item['label']} — {item['headline']}")
+                    if item.get("detail"):
+                        lines.append("  " + item["detail"])
             proof = job.get("long_input_attempt") or winner.get("long_context") or {}
             accepted = job.get("winner_long_context_accepted_tokens") or (proof.get("accepted_tokens") if proof.get("validated") else None)
             if accepted:
