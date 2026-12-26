@@ -6,7 +6,7 @@ import traceback
 
 if __name__ == "__main__":
     try:
-        from app import main
+        from legacy_tk.app import main
         main()
     except Exception:
         log = Path(__file__).resolve().parent / "results" / "launcher-error.log"

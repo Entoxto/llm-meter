@@ -26,6 +26,14 @@ def gguf(path):
     path.write_bytes(data)
 
 
+class LegacyLayoutTests(unittest.TestCase):
+    def test_tk_uses_the_original_settings_and_results_directory(self):
+        from legacy_tk import app
+
+        self.assertEqual(app.ROOT, Path(__file__).resolve().parents[1])
+        self.assertEqual(app.ModelsTab.__module__, "legacy_tk.models_tab")
+
+
 class InventoryTests(unittest.TestCase):
     def test_gguf_labels_hide_duplicate_paths_but_keep_exact_selection(self):
         paths = [r"C:\models\bonsai.gguf", r"D:\other\bonsai.gguf", r"C:\models\other.gguf"]

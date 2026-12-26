@@ -1,4 +1,4 @@
-"""Desktop UI for the Ollama meter. Run with python app.py."""
+"""Desktop UI for the Ollama meter. Run with python -m legacy_tk.app."""
 from __future__ import annotations
 
 import os
@@ -14,11 +14,11 @@ from llama_cpp import LlamaCppClient
 from engine import Cancelled
 from inventory import load_settings, save_settings, scan_gguf, testable_gguf, gguf_metadata
 from managed_server import ManagedServer
-from models_tab import ModelsTab
+from .models_tab import ModelsTab
 from model_aliases import display_name, unique_labels
 from runtime_profiles import has_managed_runtime, runtime_for
 
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parents[1]
 BG = "#101722"
 PANEL = "#192332"
 CARD = "#202d3e"

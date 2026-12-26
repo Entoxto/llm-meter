@@ -371,8 +371,8 @@ llama_cpp.py             общий низкоуровневый клиент ll
 inventory.py             обнаружение файлов и безопасные операции
 runtime_profiles.py      профили запуска по полному пути модели
 model_aliases.py          отображаемые имена
-managed_server.py        общий помощник legacy-сервера
-app.py, models_tab.py     прежний Tkinter UI
+managed_server.py        запуск сервера для прежнего измерителя и его проверок
+legacy_tk/               прежний интерфейс Tkinter (app.py, models_tab.py)
 Студия.pyw               запуск нового UI из перемещаемого checkout
 Запустить.pyw/.cmd        пользовательские точки входа в студию
 launch.pyw               запуск только прежнего Tkinter UI
