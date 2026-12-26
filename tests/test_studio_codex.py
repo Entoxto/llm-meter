@@ -13,6 +13,29 @@ from model_studio.session import SessionController
 
 
 class CodexSessionTests(unittest.TestCase):
+    def test_native_switcher_launch_from_workspace_and_override(self):
+        from model_studio.integrations import codex
+
+        with tempfile.TemporaryDirectory() as tmp, patch("subprocess.Popen") as launch:
+            root = Path(tmp).resolve()
+            exe = root / "Конфиги/bin/CodexSwitcher.exe"
+            exe.parent.mkdir(parents=True)
+            exe.touch()
+            studio = root / "Локальные модели/ollama-meter/dist/ModelStudio/ModelStudio.exe"
+            with patch.dict(os.environ, CODEX_SWITCHER_SCRIPT=""), patch.object(sys, "frozen", True, create=True), \
+                    patch.object(sys, "executable", str(studio)):
+                codex.open_switcher(root / "logs", "native-session")
+            self.assertEqual(launch.call_args.args[0], [str(exe), "-InitialProfile", "local_models"])
+            self.assertEqual(launch.call_args.kwargs["env"]["CODEX_SWITCHER_SESSION"], "native-session")
+            self.assertEqual(launch.call_args.kwargs["env"]["MODEL_STUDIO_DATA_DIR"], str(root))
+            with patch.dict(os.environ, CODEX_SWITCHER_SCRIPT=str(exe)):
+                codex.open_switcher(root / "logs", "override")
+                self.assertEqual(launch.call_args.args[0][0], str(exe))
+                exe.unlink()
+                with self.assertRaises(FileNotFoundError):
+                    codex.open_switcher(root / "logs", "missing")
+            self.assertEqual(launch.call_count, 2)
+
     def test_exports_only_connection_fields_and_replaces_old_state(self):
         with tempfile.TemporaryDirectory() as root:
             snapshot = dict(status="ready", busy="idle", backend="ollama",
