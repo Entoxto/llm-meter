@@ -4,7 +4,10 @@ This is a separate Electron process for OpenCode V2's native browser. It bundles
 
 ## Build
 
-Use Windows with Node.js 22.19 or later. Tested with Node.js 26 LTS and npm 12. Run in this directory.
+The [Windows build](../docs/BUILD.md#opencode-browser-companion) packages the companion
+in a temporary workspace. The source launcher can use the installed copy directly.
+Run the following commands here only for standalone companion development.
+Use Windows with Node.js 22.19 or later. Tested with Node.js 26 LTS and npm 12.
 
 ```powershell
 npm ci --ignore-scripts

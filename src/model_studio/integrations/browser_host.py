@@ -17,15 +17,24 @@ from model_studio.platform.paths import data_dir
 from .opencode_browser_policy import grant_browser, revoke_browser
 
 
+def _has_companion(root: Path) -> bool:
+    return all((root / name).is_file() for name in (
+        "ModelStudioBrowser.exe", "gate/index.mjs", "resources/app/app.cjs",
+    ))
+
+
 def bundle_root() -> Path:
     if getattr(sys, "frozen", False):
         return Path(sys.executable).parent / "browser-host"
-    return Path(__file__).resolve().parents[3] / "browser-host" / "dist" / "win-unpacked"
+    project = Path(__file__).resolve().parents[3]
+    development = project / "browser-host" / "dist" / "win-unpacked"
+    if _has_companion(development):
+        return development
+    return project / "dist" / "ModelStudio" / "browser-host"
 
 
 def available() -> bool:
-    root = bundle_root()
-    return (root / "ModelStudioBrowser.exe").is_file() and (root / "gate" / "index.mjs").is_file()
+    return _has_companion(bundle_root())
 
 
 class BrowserHost:

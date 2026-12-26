@@ -9,7 +9,34 @@ import unittest
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from model_studio.integrations import browser_host
 from model_studio.integrations.browser_host import BrowserHost
+
+
+class BrowserBundleTests(unittest.TestCase):
+    def test_source_shares_installation_unless_development_bundle_is_complete(self):
+        with tempfile.TemporaryDirectory() as folder:
+            project = Path(folder).resolve()
+            installed = project / "dist/ModelStudio/browser-host"
+            dev = project / "browser-host/dist/win-unpacked"
+            module = project / "src/model_studio/integrations/browser_host.py"
+            with patch.object(browser_host, "__file__", str(module)):
+                self.assertFalse(browser_host.available())
+                for root in (installed, dev):
+                    (root / "gate").mkdir(parents=True)
+                    (root / "gate/index.mjs").touch()
+                    (root / "ModelStudioBrowser.exe").touch()
+                    if root == dev:
+                        self.assertEqual(browser_host.bundle_root(), installed)
+                    (root / "resources/app").mkdir(parents=True)
+                    (root / "resources/app/app.cjs").touch()
+                    self.assertTrue(browser_host.available())
+                    self.assertEqual(browser_host.bundle_root(), root)
+
+    def test_portable_build_uses_only_its_own_companion(self):
+        exe = Path("portable/ModelStudio.exe")
+        with patch.object(sys, "frozen", True, create=True), patch.object(sys, "executable", str(exe)):
+            self.assertEqual(browser_host.bundle_root(), exe.parent / "browser-host")
 
 
 class BrowserHostTests(unittest.TestCase):

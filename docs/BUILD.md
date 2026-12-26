@@ -23,8 +23,9 @@ browser build. It builds from `packaging/ModelStudio.spec` and starts the
 packaged app with `--demo`, an
 isolated `--data-dir`, software rendering, and `--capture`. It requires a
 nonempty screenshot before declaring success. Use `-SkipSmoke` only when the
-offscreen capture is intentionally unavailable. Smoke data and the image are
-removed on success. A failure leaves its `build/pyinstaller/smoke-*` folder for diagnosis.
+offscreen capture is intentionally unavailable. Successful builds remove the smoke
+data, image and PyInstaller analysis directory. A failed smoke test leaves its
+`build/pyinstaller/smoke-*` folder for diagnosis.
 
 The spec derives source paths from its own location, so the checkout folder may
 be renamed or moved. The build script temporarily restricts `PATH` to the
@@ -46,8 +47,10 @@ before distributing it.
 
 ### OpenCode browser companion
 
-Windows packaging also builds `browser-host` with Node/npm and its committed
-lockfile. It contains the pinned OpenCode Desktop browser implementation and
+Windows packaging builds `browser-host` with Node/npm and its committed
+lockfile in a temporary directory under `build/pyinstaller`. It moves the
+companion into the output and removes the temporary npm dependencies even
+on failure. The companion contains the pinned OpenCode Desktop browser implementation and
 Electron. This is a direct folder distribution, not a self-extracting executable.
 Keep `browser-host/` beside `ModelStudio.exe` when copying the application.
 See [browser-host](../browser-host/README.md) for Node requirements, build checks,
@@ -72,8 +75,13 @@ there, move the complete staged folder into `dist/ModelStudio` and repeat the
 isolated smoke test. Restore the previous folder if the test fails. Do not copy
 user databases or accumulate timestamped installation directories.
 
-`-UseBuiltBrowserHost` reuses a companion already built from the current source;
-the script still requires its executable. Use this only after its build/checks.
+When running from source, Studio uses an explicit development build in
+`browser-host/dist/win-unpacked` if it has the executable, app and gate.
+Otherwise it shares `dist/ModelStudio/browser-host` with the installed build.
+A portable build always uses its adjacent companion. Staging and rollback
+directories are never searched. Use `-UseBuiltBrowserHost` to copy the same
+companion selected by the source launcher into a new build only after checking
+that it matches the intended browser sources and lockfile.
 The regular Python tests do not start Chromium or a model. Browser integration
 requires a separate isolated acceptance run; Qt capture alone cannot prove it.
 

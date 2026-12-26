@@ -69,19 +69,30 @@ $previousPath = $env:PATH
 $previousPythonPath = $env:PYTHONPATH
 $previousQtPluginPath = $env:QT_PLUGIN_PATH
 $previousQmlImportPath = $env:QML_IMPORT_PATH
+$browserWork = $null
 try {
     $env:UV_PROJECT_ENVIRONMENT = Join-Path $projectRoot '.venv'
     & uv sync --locked --group build --check --offline
     if ($LASTEXITCODE -ne 0) {
         throw 'Run uv sync --locked --group build before packaging.'
     }
-    $browserRoot = Join-Path $projectRoot 'browser-host'
-    $browserBundle = Join-Path $browserRoot 'dist\win-unpacked'
-    if (-not $UseBuiltBrowserHost) {
-        & npm.cmd --prefix $browserRoot ci --ignore-scripts
+    if ($UseBuiltBrowserHost) {
+        $relativeBundle = & $python -B -c 'from pathlib import Path; from model_studio.integrations.browser_host import available, bundle_root; available() and print(bundle_root().relative_to(Path.cwd()))'
+        if ($LASTEXITCODE -ne 0 -or -not $relativeBundle) { throw 'No complete Studio browser host found.' }
+        $browserBundle = Join-Path $projectRoot $relativeBundle
+    } else {
+        # npm ci replaces node_modules. Keep both that tree and the intermediate
+        # Electron package out of the developer's checkout, even on failure.
+        $scratch = Join-Path $buildRoot ('browser-' + [guid]::NewGuid().ToString('N'))
+        $browserWork = (New-Item -ItemType Directory -Path $scratch).FullName
+        Get-ChildItem -LiteralPath (Join-Path $projectRoot 'browser-host') |
+            Where-Object { $_.Name -notin 'node_modules', 'dist' } |
+            Copy-Item -Destination $browserWork -Recurse
+        & npm.cmd --prefix $browserWork ci --ignore-scripts
         if ($LASTEXITCODE -ne 0) { throw 'Browser host dependency installation failed.' }
-        & npm.cmd --prefix $browserRoot run package:win
+        & npm.cmd --prefix $browserWork run package:win
         if ($LASTEXITCODE -ne 0) { throw 'Browser host build failed.' }
+        $browserBundle = Join-Path $browserWork 'dist\win-unpacked'
     }
     if (-not (Test-Path -LiteralPath (Join-Path $browserBundle 'ModelStudioBrowser.exe') -PathType Leaf)) {
         throw 'Browser host bundle missing. Build browser-host before packaging Studio.'
@@ -118,7 +129,12 @@ try {
     if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) {
         throw "Missing output: $exe"
     }
-    Copy-Item -LiteralPath $browserBundle -Destination (Join-Path $distTarget 'browser-host') -Recurse
+    $companion = Join-Path $distTarget 'browser-host'
+    if ($UseBuiltBrowserHost) {
+        Copy-Item -LiteralPath $browserBundle -Destination $companion -Recurse
+    } else {
+        [IO.Directory]::Move($browserBundle, $companion)
+    }
     if (-not $SkipSmoke) {
         $smokeRoot = Join-Path $buildRoot ('smoke-' + [guid]::NewGuid().ToString('N'))
         New-Item -ItemType Directory -Force -Path $smokeRoot | Out-Null
@@ -155,6 +171,7 @@ try {
     if ($staged) {
         Get-BundleInventory $distTarget | Set-Content -LiteralPath $manifest -Encoding UTF8
     }
+    Remove-Item -LiteralPath $analysisTarget -Recurse -Force
     Write-Host "Build ready: $exe"
 }
 finally {
@@ -164,4 +181,7 @@ finally {
     $env:QT_PLUGIN_PATH = $previousQtPluginPath
     $env:QML_IMPORT_PATH = $previousQmlImportPath
     Pop-Location
+    if ($browserWork) {
+        Remove-Item -LiteralPath $browserWork -Recurse -Force
+    }
 }
