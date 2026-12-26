@@ -18,19 +18,6 @@ uv sync --locked --group build
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\build_windows.ps1
 ```
 
-The default package includes the OpenCode browser. For the smaller package
-without Node, npm or Electron, run this command after the same uv sync.
-
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File tools\build_windows.ps1 -WithoutBrowserHost
-```
-
-Copy the entire `build/staged-core/ModelStudio` folder. This variant keeps the
-model launcher, chat and OpenCode Web. The built-in browser tools are disabled.
-It has its own verified staging inventory and cannot reuse `-UseBuiltBrowserHost`.
-Check that the output has no `browser-host` directory and the smoke capture passes.
-Use a full build to restore the browser tools.
-
 The script checks the local environment against the lock before packaging. It builds from `packaging/ModelStudio.spec` and starts the
 packaged app with `--demo`, an
 isolated `--data-dir`, software rendering, and `--capture`. It requires a
@@ -44,6 +31,23 @@ be renamed or moved. The build script temporarily restricts `PATH` to the
 venv, Python, and Windows directories. This prevents unrelated DLLs already on
 the developer's `PATH` from being included in the distribution. It restores
 the original environment afterward.
+
+## Optional build without Electron
+
+Keep the full installation in `dist/ModelStudio`. Build this variant only on
+explicit request. An absent `build/staged-core` directory is expected during
+normal development, including Python package checks.
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\build_windows.ps1 -WithoutBrowserHost
+```
+
+The output in `build/staged-core/ModelStudio` keeps the model launcher, chat
+and OpenCode Web. It disables built-in browser tools and requires neither Node
+nor npm. It has a separate staging inventory and cannot reuse `-UseBuiltBrowserHost`.
+Check that the smoke capture passes and the output has no `browser-host` directory.
+For a test-only request, verify the generated files against `.modelstudio.sha256`
+and remove the temporary output and inventory after the check.
 
 ## Why PyInstaller
 

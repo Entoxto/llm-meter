@@ -74,6 +74,8 @@
 
 Синхронизируйте окружение из корня через uv. При обновлении зависимостей меняйте ограничения в `pyproject.toml` по необходимости, обновите `uv.lock` через `uv lock --upgrade` и проверьте тесты, демонстрацию Qt и [сборку с отдельным выходным каталогом](docs/BUILD.md). Для обновления Python сверяйте `.python-version` и режим журнала SQLite на временной БД.
 
+На диске оставляйте только полную Студию в `dist/ModelStudio`. [Облегчённую версию](docs/BUILD.md#optional-build-without-electron) с `-WithoutBrowserHost` собирайте только по прямому запросу пользователя. Если `build/staged-core` отсутствует, восстанавливать его для обычных проверок не нужно.
+
 ```powershell
 uv sync --locked --group build
 .venv\Scripts\python.exe -m unittest discover -s tests -p 'test_studio_adaptive.py' -q
