@@ -81,11 +81,14 @@ inventory, link or existing custom destination stops replacement for inspection.
 Keep user files, measurements and logs outside this generated bundle.
 
 For a local update, close Studio and its companion after the staged checks pass.
-Keep one verified previous installation in `build/rollback/ModelStudio`.
-Inspect any existing rollback before retiring it. Move the current installation
-there, move the complete staged folder into `dist/ModelStudio` and repeat the
-isolated smoke test. Restore the previous folder if the test fails. Do not copy
-user databases or accumulate timestamped installation directories.
+Check that the working release can be rebuilt from its Git commit. Keep the
+current installation temporarily during the swap. Move the complete staged
+folder into `dist/ModelStudio` and repeat the isolated smoke test. Restore the
+original folder if the test fails. After success, remove the temporary copy
+once you have verified it contains only generated application files.
+For a later rollback, check out the required commit in a separate Git worktree
+and follow that revision's build instructions. Git does not restore user data.
+Keep database backups separate from application builds.
 
 When running from source, Studio uses an explicit development build in
 `browser-host/dist/win-unpacked` if it has the executable, app and gate.

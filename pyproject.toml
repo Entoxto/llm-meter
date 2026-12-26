@@ -20,6 +20,7 @@ include-package-data = true
 py-modules = ["engine", "llama_cpp", "inventory", "runtime_profiles", "model_aliases"]
 
 [tool.setuptools.package-dir]
+"" = "."
 model_studio = "src/model_studio"
 
 [tool.setuptools.packages.find]

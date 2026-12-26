@@ -121,6 +121,8 @@ uv sync --locked
 .venv\Scripts\python.exe -m unittest discover -s tests -q
 ```
 
+После синхронизации можно запускать Студию из любой папки. Укажите полный путь к `.venv\Scripts\python.exe` проекта и передайте `-m model_studio`. [Тест запуска](tests/test_studio_package.py) проверяет установку из отдельной рабочей папки.
+
 Для [упаковки приложения](docs/BUILD.md) добавьте к команде синхронизации `--group build`.
 
 - [Навигация для агентов и команды проверок](AGENTS.md)
