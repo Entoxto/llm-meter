@@ -17,7 +17,7 @@ model-studio = "model_studio.bootstrap:main"
 
 [tool.setuptools]
 include-package-data = true
-py-modules = ["engine", "llama_cpp", "inventory", "managed_server", "runtime_profiles", "model_aliases"]
+py-modules = ["engine", "llama_cpp", "inventory", "runtime_profiles", "model_aliases"]
 
 [tool.setuptools.package-dir]
 model_studio = "src/model_studio"

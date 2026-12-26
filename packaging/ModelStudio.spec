@@ -7,7 +7,7 @@ ENTRY = ROOT / "packaging" / "launcher.py"
 
 hiddenimports = collect_submodules("model_studio") + [
     "PySide6.QtSvg",
-    "engine", "llama_cpp", "inventory", "managed_server",
+    "engine", "llama_cpp", "inventory",
     "runtime_profiles", "model_aliases",
 ]
 

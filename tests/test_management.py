@@ -4,14 +4,14 @@ import struct
 import tempfile
 import threading
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from engine import Cancelled, Client
+from engine import Client
 from inventory import (gguf_metadata, scan_gguf, delete_gguf, fingerprint,
-                       delete_ollama, load_settings, save_settings, testable_gguf)
-from managed_server import ManagedServer
-from runtime_profiles import has_managed_runtime, runtime_for
+                       delete_ollama, testable_gguf)
+from model_studio.storage import Store
+from runtime_profiles import runtime_for
 from model_aliases import alias_for, display_name, set_alias, unique_labels
 
 
@@ -24,14 +24,6 @@ def gguf(path):
         data += string(key) + struct.pack("<I", 8) + string(value)
     data += string("general.file_type") + struct.pack("<II", 4, 15)
     path.write_bytes(data)
-
-
-class LegacyLayoutTests(unittest.TestCase):
-    def test_tk_uses_the_original_settings_and_results_directory(self):
-        from legacy_tk import app
-
-        self.assertEqual(app.ROOT, Path(__file__).resolve().parents[1])
-        self.assertEqual(app.ModelsTab.__module__, "legacy_tk.models_tab")
 
 
 class InventoryTests(unittest.TestCase):
@@ -113,9 +105,9 @@ class InventoryTests(unittest.TestCase):
         self.assertIn("Неполный GGUF metadata", rows[0]["error"])
 
     def test_settings_preserve_removed_default_folder(self):
-        path = self.root / "settings.json"
-        save_settings(path, {"model_dirs": [], "server_exe": "test"})
-        self.assertEqual(load_settings(path)["model_dirs"], [])
+        store = Store(self.root / "studio.db")
+        store.save_settings({"model_dirs": [], "server_exe": "test"})
+        self.assertEqual(store.settings()["model_dirs"], [])
 
     def test_aliases_are_persistent_labels_not_model_identifiers(self):
         model = self.root / "original.gguf"
@@ -124,8 +116,9 @@ class InventoryTests(unittest.TestCase):
         set_alias(settings, "gguf", model, "Моя модель")
         set_alias(settings, "ollama", "org/model:latest", "Локальная модель",
                   "http://127.0.0.1:11434")
-        save_settings(self.root / "settings.json", settings)
-        loaded = load_settings(self.root / "settings.json")
+        store = Store(self.root / "studio.db")
+        store.save_settings(settings)
+        loaded = store.settings()
         labels = unique_labels([(str(model), display_name(loaded, "gguf", model))])
         self.assertEqual(labels["Моя модель"], str(model))
         self.assertTrue(model.is_file())
@@ -140,13 +133,21 @@ class InventoryTests(unittest.TestCase):
 
     def test_local_runtime_registry_survives_older_settings_file(self):
         path = self.root / "settings.json"
-        save_settings(path, {"model_dirs": [], "server_exe": "normal.exe"})
+        path.write_text(json.dumps({"model_dirs": [], "server_exe": "normal.exe"}), encoding="utf-8")
         path.with_name("runtime_profiles.local.json").write_text(json.dumps({
             "runtime_profiles": {"mtp": {"executable": "mtp.exe"}},
             "model_profiles": {"C:/models/test.gguf": "mtp"}}), encoding="utf-8")
-        settings = load_settings(path)
+        store = Store(self.root / "studio.db")
+        store.import_legacy(self.root)
+        settings = store.settings()
         self.assertEqual(settings["runtime_profiles"]["mtp"]["executable"], "mtp.exe")
         self.assertEqual(settings["server_exe"], "normal.exe")
+
+        profile = runtime_for(settings, "C:/models/test.gguf", settings["server_exe"])
+        self.assertEqual(profile["executable"], "mtp.exe")
+        self.assertEqual(profile["id"], "mtp")
+        fallback = runtime_for(settings, "C:/models/other.gguf", settings["server_exe"])
+        self.assertEqual(fallback["executable"], "normal.exe")
 
     def test_ollama_unloads_then_deletes_only_selected_tag(self):
         row = {"name": "test:tag", "digest": "abc", "size": 100}
@@ -212,125 +213,6 @@ class InventoryTests(unittest.TestCase):
             server.shutdown()
             server.server_close()
             thread.join()
-
-
-class ManagedTests(unittest.TestCase):
-    def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
-        root = Path(self.temp.name)
-        self.exe, self.model = root / "server.exe", root / "model.gguf"
-        self.exe.touch()
-        gguf(self.model)
-        self.server = ManagedServer(root / "logs")
-        self.stop = threading.Event()
-        self.process = Mock()
-        self.process.poll.return_value = None
-        self.client = Mock()
-        self.client.host = "http://127.0.0.1:8081"
-        self.client.list_models.return_value = [{"name": "test"}]
-        self.client.model_info = {"model_path": str(self.model), "context_limit": 65536}
-
-    def tearDown(self):
-        self.temp.cleanup()
-
-    def run_server(self, context=65536, timeout=1):
-        return self.server.ensure(str(self.exe), str(self.model), self.client.host, context,
-                                  self.stop, lambda *args: None, timeout=timeout)
-
-    def test_context_arguments_verified_and_changed_context_restarts(self):
-        with patch("managed_server.LlamaCppClient", return_value=self.client), \
-             patch("managed_server.socket.socket"), \
-             patch("managed_server.subprocess.Popen", return_value=self.process) as launch:
-            self.run_server()
-            args = launch.call_args.args[0]
-            self.assertEqual(args[args.index("-c") + 1], "65536")
-            self.assertEqual(args[args.index("-np") + 1], "1")
-            self.run_server()
-            self.assertEqual(launch.call_count, 1)
-            self.client.model_info["context_limit"] = 32768
-            self.run_server(32768)
-            self.assertEqual(launch.call_count, 2)
-            self.process.terminate.assert_called_once()
-            self.assertTrue(self.server.running)
-
-    def test_model_profile_uses_separate_runtime_and_restarts_when_flags_change(self):
-        custom_exe = self.exe.parent / "mtp-server.exe"
-        custom_exe.touch()
-        profile = {"name": "Prism MTP", "executable": str(custom_exe),
-                   "extra_args": ["-fa", "on", "--spec-type", "draft-mtp", "--spec-draft-n-max", "2"],
-                   "capabilities": ["mtp"]}
-        settings = {"model_profiles": {str(self.model): "prism-mtp"},
-                    "runtime_profiles": {"prism-mtp": profile},
-                    "server_exe": "", "model_dirs": [str(self.model.parent)]}
-        self.assertTrue(has_managed_runtime(settings))
-        self.assertEqual(runtime_for(settings, self.model, self.exe), dict(profile, id="prism-mtp"))
-        self.assertEqual(runtime_for(settings, self.exe.parent / "other.gguf", self.exe)["executable"], self.exe)
-        with patch("managed_server.LlamaCppClient", return_value=self.client), \
-             patch("managed_server.socket.socket"), \
-             patch("managed_server.subprocess.Popen", return_value=self.process) as launch:
-            self.server.ensure(str(self.exe), str(self.model), self.client.host, 65536,
-                               self.stop, lambda *args: None, profile=profile)
-            args = launch.call_args.args[0]
-            self.assertEqual(args[0], str(custom_exe))
-            self.assertIn("draft-mtp", args)
-            self.assertEqual(self.client.required_capabilities, ("mtp",))
-            self.server.ensure(str(self.exe), str(self.model), self.client.host, 65536,
-                               self.stop, lambda *args: None, profile=dict(profile, extra_args=["-fa", "on"]))
-            self.assertEqual(launch.call_count, 2)
-
-    def test_actual_context_mismatch_stops_process(self):
-        self.client.model_info["context_limit"] = 4096
-        with patch("managed_server.LlamaCppClient", return_value=self.client), \
-             patch("managed_server.socket.socket"), \
-             patch("managed_server.subprocess.Popen", return_value=self.process):
-            with self.assertRaisesRegex(RuntimeError, "4096"):
-                self.run_server()
-        self.process.terminate.assert_called_once()
-        self.assertFalse(self.server.running)
-
-    def test_timeout_and_cancel_cleanup(self):
-        self.client.request.side_effect = RuntimeError("loading")
-        with patch("managed_server.LlamaCppClient", return_value=self.client), \
-             patch("managed_server.socket.socket"), \
-             patch("managed_server.subprocess.Popen", return_value=self.process):
-            with self.assertRaisesRegex(RuntimeError, "не запустился"):
-                self.run_server(timeout=.01)
-            self.assertFalse(self.server.running)
-            self.stop.set()
-            with self.assertRaises(Cancelled):
-                self.run_server()
-
-    def test_crash_cleanup_and_readable_error(self):
-        self.process.poll.return_value = 1
-        with patch("managed_server.LlamaCppClient", return_value=self.client), \
-             patch("managed_server.socket.socket"), \
-             patch("managed_server.subprocess.Popen", return_value=self.process):
-            with self.assertRaisesRegex(RuntimeError, "недостаточно памяти"):
-                self.run_server()
-            self.assertFalse(self.server.running)
-
-    def test_occupied_port_never_stops_external_server(self):
-        with patch("managed_server.LlamaCppClient", return_value=self.client), \
-             patch("managed_server.socket.socket") as sock, \
-             patch("managed_server.subprocess.Popen") as launch:
-            sock.return_value.__enter__.return_value.bind.side_effect = OSError("busy")
-            with self.assertRaisesRegex(RuntimeError, "занят"):
-                self.run_server()
-            launch.assert_not_called()
-            self.assertFalse(self.server.running)
-
-    def test_cancel_during_startup_stops_owned_process(self):
-        def cancel(*args, **kwargs):
-            self.stop.set()
-            raise RuntimeError("loading")
-        self.client.request.side_effect = cancel
-        with patch("managed_server.LlamaCppClient", return_value=self.client), \
-             patch("managed_server.socket.socket"), \
-             patch("managed_server.subprocess.Popen", return_value=self.process):
-            with self.assertRaises(Cancelled):
-                self.run_server()
-            self.process.terminate.assert_called_once()
-            self.assertFalse(self.server.running)
 
 
 if __name__ == "__main__":

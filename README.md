@@ -130,6 +130,5 @@ uv sync --locked
 - [Windows-сборка](docs/BUILD.md)
 - [Подключение OpenCode](docs/OPENCODE.md)
 - [Снимки работающего интерфейса и проверка](docs/design-v2/design-qa.md)
-- [Прежний измеритель](docs/LEGACY.md) — временно доступен через `launch.pyw` для сверки миграции.
 
-Основной код находится в `src/model_studio`. Старые `engine.py`, `llama_cpp.py`, `inventory.py` и `runtime_profiles.py` пока служат общими адаптерами: измерения не скопированы во второй runner.
+Основной код находится в `src/model_studio`. Корневые модули отвечают за транспорт, измерения, обработку GGUF, профили запуска и имена моделей.

@@ -1,6 +1,6 @@
 """Declarative, per-GGUF managed llama-server profiles.
 
-Only paths explicitly associated in settings.json use a custom runtime. All
+Only paths explicitly associated in model_profiles use a custom runtime. All
 other GGUFs retain the existing default executable and launch arguments.
 """
 from pathlib import Path
@@ -8,14 +8,6 @@ from pathlib import Path
 
 def model_key(path):
     return str(Path(path).resolve()).casefold()
-
-
-def has_managed_runtime(settings):
-    executables = [settings.get("server_exe", "")]
-    executables += [profile.get("executable", "") for profile in
-                    settings.get("runtime_profiles", {}).values() if isinstance(profile, dict)]
-    return (any(path and Path(path).is_file() for path in executables)
-            and any(Path(folder).is_dir() for folder in settings.get("model_dirs", [])))
 
 
 def runtime_for(settings, model, default_executable):
