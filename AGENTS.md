@@ -168,9 +168,10 @@ Qt-версия использует корневые `engine.py`, `llama_cpp.py
 | Ручной профиль и «Назад» | [test_studio_launch_profiles.py](tests/test_studio_launch_profiles.py) проверяет миграцию/чтение БД после перезапуска, коллизии имени, полный снимок доступной модели и среды, независимость черновика от активной сессии. [test_studio_launch_profile_ui.py](tests/test_studio_launch_profile_ui.py) проверяет переходы кнопкой и Esc, сохранение черновика, приоритет модального диалога, подтверждение совпадающего имени и действия с карточкой. |
 | OpenCode и браузер | [test_studio_opencode.py](tests/test_studio_opencode.py), [test_studio_opencode_context.py](tests/test_studio_opencode_context.py), [test_studio_browser_host.py](tests/test_studio_browser_host.py), [test_studio_opencode_browser_policy.py](tests/test_studio_opencode_browser_policy.py). Отдельная реальная проверка использует изолированные данные и установленные компоненты. |
 
-PowerShell из корня проекта после установки `.venv` по README:
+Синхронизируйте окружение из корня через uv. При обновлении зависимостей меняйте ограничения в `pyproject.toml` по необходимости, обновите `uv.lock` через `uv lock --upgrade` и проверьте тесты, демонстрацию Qt и [сборку с отдельным выходным каталогом](docs/BUILD.md). Для обновления Python сверяйте `.python-version` и режим журнала SQLite на временной БД.
 
 ```powershell
+uv sync --locked --group build
 .venv\Scripts\python.exe -m unittest discover -s tests -p 'test_studio_adaptive.py' -q
 .venv\Scripts\python.exe -m unittest discover -s tests -q
 $qmlFiles = (Get-ChildItem src/model_studio/desktop/qml -Filter *.qml).FullName

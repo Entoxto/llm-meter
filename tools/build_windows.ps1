@@ -21,15 +21,21 @@ if (-not $distTarget.StartsWith($projectPrefix, [StringComparison]::OrdinalIgnor
     throw 'Build paths escaped the project directory.'
 }
 if (-not (Test-Path -LiteralPath $python -PathType Leaf)) {
-    throw 'Create the project .venv and install the build requirements first.'
+    throw 'Run uv sync --locked --group build before packaging.'
 }
 
 Push-Location $projectRoot
+$previousUVEnvironment = $env:UV_PROJECT_ENVIRONMENT
 $previousPath = $env:PATH
 $previousPythonPath = $env:PYTHONPATH
 $previousQtPluginPath = $env:QT_PLUGIN_PATH
 $previousQmlImportPath = $env:QML_IMPORT_PATH
 try {
+    $env:UV_PROJECT_ENVIRONMENT = Join-Path $projectRoot '.venv'
+    & uv sync --locked --group build --check --offline
+    if ($LASTEXITCODE -ne 0) {
+        throw 'Run uv sync --locked --group build before packaging.'
+    }
     $browserRoot = Join-Path $projectRoot 'browser-host'
     $browserBundle = Join-Path $browserRoot 'dist\win-unpacked'
     if (-not $UseBuiltBrowserHost) {
@@ -40,10 +46,6 @@ try {
     }
     if (-not (Test-Path -LiteralPath (Join-Path $browserBundle 'ModelStudioBrowser.exe') -PathType Leaf)) {
         throw 'Browser host bundle missing. Build browser-host before packaging Studio.'
-    }
-    & $python -c "import PyInstaller, PySide6; assert PyInstaller.__version__ == '6.22.3'; assert PySide6.__version__ == '6.11.2'"
-    if ($LASTEXITCODE -ne 0) {
-        throw 'Expected PyInstaller 6.22.3 and PySide6 6.11.2 in .venv.'
     }
     $pythonBase = (& $python -c 'import sys; print(sys.base_prefix)').Trim()
     # Desktop hosts may prepend unrelated native DLLs to PATH. PyInstaller
@@ -108,6 +110,7 @@ try {
     Write-Host "Build ready: $exe"
 }
 finally {
+    $env:UV_PROJECT_ENVIRONMENT = $previousUVEnvironment
     $env:PATH = $previousPath
     $env:PYTHONPATH = $previousPythonPath
     $env:QT_PLUGIN_PATH = $previousQtPluginPath

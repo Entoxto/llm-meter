@@ -1,13 +1,16 @@
 [build-system]
-requires = ["setuptools>=75"]
+requires = ["setuptools==84.2.1"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "model-studio"
 version = "0.1.0"
 description = "Local model sessions, chat and measured launch configurations"
-requires-python = ">=3.11"
-dependencies = ["PySide6==6.11.2"]
+requires-python = ">=3.11,<3.16"
+dependencies = ["PySide6-Essentials>=6.12.1,<7"]
+
+[dependency-groups]
+build = ["pyinstaller>=6.22.3,<7"]
 
 [project.gui-scripts]
 model-studio = "model_studio.bootstrap:main"

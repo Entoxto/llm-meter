@@ -8,21 +8,19 @@ is written under `%LOCALAPPDATA%/ModelStudio`.
 
 ## Rebuild
 
-Tested on Windows 11 x64 with Python **3.14.7**, PySide6 **6.11.2**,
-PyInstaller **6.22.3**, and `pyinstaller-hooks-contrib` **2026.7**. The exact
-build dependencies are in `packaging/requirements-build.txt`.
-
-From the repository root in PowerShell:
+Use uv from the repository root in PowerShell. The Python version is pinned in
+`.python-version`. The app and the `build` dependency group share `uv.lock`.
+Use the locked group for packaging so PyInstaller and its hooks stay in sync
+with Qt. The project needs only PySide6 Essentials for its QML and SVG imports.
 
 ```powershell
-py -3.14 -m venv .venv
-.venv\Scripts\python.exe -m pip install -r packaging\requirements-build.txt
-.venv\Scripts\python.exe -m pip install -e .
+uv sync --locked --group build
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\build_windows.ps1
 ```
 
-The script checks the pinned PySide6 and PyInstaller versions, builds from
-`packaging/ModelStudio.spec`, then starts the packaged app with `--demo`, an
+The script verifies the local environment against the lock before starting the
+browser build. It builds from `packaging/ModelStudio.spec` and starts the
+packaged app with `--demo`, an
 isolated `--data-dir`, software rendering, and `--capture`. It requires a
 nonempty screenshot before declaring success. Use `-SkipSmoke` only when the
 offscreen capture is intentionally unavailable. The smoke data and image live
