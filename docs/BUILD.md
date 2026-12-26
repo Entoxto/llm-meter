@@ -18,8 +18,20 @@ uv sync --locked --group build
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\build_windows.ps1
 ```
 
-The script verifies the local environment against the lock before starting the
-browser build. It builds from `packaging/ModelStudio.spec` and starts the
+The default package includes the OpenCode browser. For the smaller package
+without Node, npm or Electron, run this command after the same uv sync.
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\build_windows.ps1 -WithoutBrowserHost
+```
+
+Copy the entire `build/staged-core/ModelStudio` folder. This variant keeps the
+model launcher, chat and OpenCode Web. The built-in browser tools are disabled.
+It has its own verified staging inventory and cannot reuse `-UseBuiltBrowserHost`.
+Check that the output has no `browser-host` directory and the smoke capture passes.
+Use a full build to restore the browser tools.
+
+The script checks the local environment against the lock before packaging. It builds from `packaging/ModelStudio.spec` and starts the
 packaged app with `--demo`, an
 isolated `--data-dir`, software rendering, and `--capture`. It requires a
 nonempty screenshot before declaring success. Use `-SkipSmoke` only when the
@@ -39,7 +51,7 @@ The architecture proposed `pyside6-deploy` as the first candidate. Its
 standalone dry run on this machine required Nuitka and reported that `dumpbin`
 was unavailable; no C compiler was present on `PATH`. PyInstaller provided a
 Windows folder build using pinned wheels from the Python package index, without
-installing a compiler or changing the system Python. The distribution includes Qt Quick, QML modules and the Electron companion. This is a verified
+installing a compiler or changing the system Python. The distribution includes Qt Quick, QML modules and, by default, the Electron companion. This is a verified
 developer build, not a signed installer. Run a final build after UI/QML changes
 before distributing it.
 
@@ -47,7 +59,7 @@ before distributing it.
 
 ### OpenCode browser companion
 
-Windows packaging builds `browser-host` with Node/npm and its committed
+Full Windows packaging builds `browser-host` with Node/npm and its committed
 lockfile in a temporary directory under `build/pyinstaller`. It moves the
 companion into the output and removes the temporary npm dependencies even
 on failure. The companion contains the pinned OpenCode Desktop browser implementation and
@@ -63,7 +75,7 @@ to the fixed staging directory. Select the same directory explicitly for QA.
 powershell -NoProfile -ExecutionPolicy Bypass -File tools/build_windows.ps1 -OutputRoot build/staged-release
 ```
 
-Only the staged `ModelStudio` folder is reusable. The script compares it with
+Only the matching staged `ModelStudio` folder is reusable. The script compares it with
 `.modelstudio.sha256` from the previous successful build. A change, missing
 inventory, link or existing custom destination stops replacement for inspection.
 Keep user files, measurements and logs outside this generated bundle.

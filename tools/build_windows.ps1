@@ -1,14 +1,21 @@
 param(
     [switch]$SkipSmoke,
     [string]$OutputRoot = 'dist',
-    [switch]$UseBuiltBrowserHost
+    [switch]$UseBuiltBrowserHost,
+    [switch]$WithoutBrowserHost
 )
 
 $ErrorActionPreference = 'Stop'
+if ($WithoutBrowserHost -and $UseBuiltBrowserHost) {
+    throw 'Choose either -WithoutBrowserHost or -UseBuiltBrowserHost.'
+}
+if ($WithoutBrowserHost -and -not $PSBoundParameters.ContainsKey('OutputRoot')) {
+    $OutputRoot = 'build\staged-core'
+}
 $projectRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $python = Join-Path $projectRoot '.venv\Scripts\python.exe'
 $installed = Join-Path $projectRoot 'dist\ModelStudio'
-if (-not $PSBoundParameters.ContainsKey('OutputRoot') -and (Test-Path -LiteralPath $installed)) {
+if (-not $WithoutBrowserHost -and -not $PSBoundParameters.ContainsKey('OutputRoot') -and (Test-Path -LiteralPath $installed)) {
     $OutputRoot = 'build\staged-release'
     Write-Host "Keeping the installed copy. Rebuilding in $OutputRoot."
 }
@@ -31,7 +38,8 @@ if (-not (Test-Path -LiteralPath $python -PathType Leaf)) {
 
 # Reuse only a known, unchanged staging output. An installation or an unknown
 # folder (including an interrupted build) must always survive a rebuild.
-$staged = $distTarget -eq (Join-Path $projectRoot 'build\staged-release\ModelStudio')
+$stagingRoot = if ($WithoutBrowserHost) { 'build\staged-core' } else { 'build\staged-release' }
+$staged = $distRoot.TrimEnd('\') -eq (Join-Path $projectRoot $stagingRoot)
 $manifest = Join-Path $distRoot '.modelstudio.sha256'
 function Get-BundleInventory([string]$Directory) {
     foreach ($item in Get-ChildItem -LiteralPath $Directory -Force | Sort-Object Name) {
@@ -80,7 +88,7 @@ try {
         $relativeBundle = & $python -B -c 'from pathlib import Path; from model_studio.integrations.browser_host import available, bundle_root; available() and print(bundle_root().relative_to(Path.cwd()))'
         if ($LASTEXITCODE -ne 0 -or -not $relativeBundle) { throw 'No complete Studio browser host found.' }
         $browserBundle = Join-Path $projectRoot $relativeBundle
-    } else {
+    } elseif (-not $WithoutBrowserHost) {
         # npm ci replaces node_modules. Keep both that tree and the intermediate
         # Electron package out of the developer's checkout, even on failure.
         $scratch = Join-Path $buildRoot ('browser-' + [guid]::NewGuid().ToString('N'))
@@ -94,7 +102,7 @@ try {
         if ($LASTEXITCODE -ne 0) { throw 'Browser host build failed.' }
         $browserBundle = Join-Path $browserWork 'dist\win-unpacked'
     }
-    if (-not (Test-Path -LiteralPath (Join-Path $browserBundle 'ModelStudioBrowser.exe') -PathType Leaf)) {
+    if (-not $WithoutBrowserHost -and -not (Test-Path -LiteralPath (Join-Path $browserBundle 'ModelStudioBrowser.exe') -PathType Leaf)) {
         throw 'Browser host bundle missing. Build browser-host before packaging Studio.'
     }
     $pythonBase = (& $python -c 'import sys; print(sys.base_prefix)').Trim()
@@ -130,7 +138,9 @@ try {
         throw "Missing output: $exe"
     }
     $companion = Join-Path $distTarget 'browser-host'
-    if ($UseBuiltBrowserHost) {
+    if ($WithoutBrowserHost) {
+        if (Test-Path -LiteralPath $companion) { throw 'Unexpected browser host in core build.' }
+    } elseif ($UseBuiltBrowserHost) {
         Copy-Item -LiteralPath $browserBundle -Destination $companion -Recurse
     } else {
         [IO.Directory]::Move($browserBundle, $companion)
