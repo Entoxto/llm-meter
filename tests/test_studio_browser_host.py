@@ -62,6 +62,18 @@ class BrowserHostTests(unittest.TestCase):
         self.assertEqual(host.snapshot()["status"], "unavailable")
         self.assertNotIn("secret", str(host.snapshot()))
 
+    def test_native_permissions_publish_readiness_without_writing_session(self):
+        with tempfile.TemporaryDirectory() as folder:
+            lease = Path(folder) / "ready.json"
+            host = BrowserHost(ready_file=lease, native_permissions=True)
+            host._project = "C:/Project"
+            session = {"location": {"directory": host._project}}
+            for enabled in (True, False):
+                with patch.object(host, "_request", return_value={"data": session}) as request:
+                    host._set_permission("ses_one", enabled)
+                    request.assert_called_once_with("/api/session/ses_one")
+                    self.assertEqual(json.loads(lease.read_text())["sessions"], ["ses_one"] if enabled else [])
+
     def test_attachment_grants_only_matching_project_and_detach_revokes(self):
         host = BrowserHost()
         host._project = "C:/Project"

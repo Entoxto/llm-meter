@@ -227,6 +227,10 @@ class OpenCodeTests(unittest.TestCase):
                                         host="http://127.0.0.1:8080"))
             self.assertEqual(result["browser"]["status"], "unavailable")
             disable.assert_called_once()
+            config = disable.call_args.args[1]
+            self.assertTrue(host.call_args.kwargs["native_permissions"])
+            self.assertTrue(config["plugins"][0]["options"]["native_permissions"])
+            self.assertEqual(config["permissions"], [{"action": "subagent", "resource": "*", "effect": "deny"}])
             popen.return_value.terminate.assert_not_called()
             opencode.stop_web()
             host.return_value.close.assert_called_once()

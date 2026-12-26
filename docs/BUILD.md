@@ -23,9 +23,8 @@ browser build. It builds from `packaging/ModelStudio.spec` and starts the
 packaged app with `--demo`, an
 isolated `--data-dir`, software rendering, and `--capture`. It requires a
 nonempty screenshot before declaring success. Use `-SkipSmoke` only when the
-offscreen capture is intentionally unavailable. The smoke data and image live
-in a unique `build/pyinstaller/smoke-*` directory; they are not placed in the
-distribution.
+offscreen capture is intentionally unavailable. Smoke data and the image are
+removed on success. A failure leaves its `build/pyinstaller/smoke-*` folder for diagnosis.
 
 The spec derives source paths from its own location, so the checkout folder may
 be renamed or moved. The build script temporarily restricts `PATH` to the
@@ -39,8 +38,7 @@ The architecture proposed `pyside6-deploy` as the first candidate. Its
 standalone dry run on this machine required Nuitka and reported that `dumpbin`
 was unavailable; no C compiler was present on `PATH`. PyInstaller provided a
 Windows folder build using pinned wheels from the Python package index, without
-installing a compiler or changing the system Python. The current folder is
-about 404 MiB because it contains Qt Quick and QML modules. This is a verified
+installing a compiler or changing the system Python. The distribution includes Qt Quick, QML modules and the Electron companion. This is a verified
 developer build, not a signed installer. Run a final build after UI/QML changes
 before distributing it.
 
@@ -52,13 +50,27 @@ Windows packaging also builds `browser-host` with Node/npm and its committed
 lockfile. It contains the pinned OpenCode Desktop browser implementation and
 Electron. This is a direct folder distribution, not a self-extracting executable.
 Keep `browser-host/` beside `ModelStudio.exe` when copying the application.
-See `browser-host/` for third-party provenance and licensing.
+See [browser-host](../browser-host/README.md) for Node requirements, build checks,
+third-party provenance and licensing.
 
-To stage an update without replacing the running installation:
+With an existing installation, the default command keeps it in place and switches
+to the fixed staging directory. Select the same directory explicitly for QA.
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File tools/build_windows.ps1 -OutputRoot build/staged-release
 ```
+
+Only the staged `ModelStudio` folder is reusable. The script compares it with
+`.modelstudio.sha256` from the previous successful build. A change, missing
+inventory, link or existing custom destination stops replacement for inspection.
+Keep user files, measurements and logs outside this generated bundle.
+
+For a local update, close Studio and its companion after the staged checks pass.
+Keep one verified previous installation in `build/rollback/ModelStudio`.
+Inspect any existing rollback before retiring it. Move the current installation
+there, move the complete staged folder into `dist/ModelStudio` and repeat the
+isolated smoke test. Restore the previous folder if the test fails. Do not copy
+user databases or accumulate timestamped installation directories.
 
 `-UseBuiltBrowserHost` reuses a companion already built from the current source;
 the script still requires its executable. Use this only after its build/checks.

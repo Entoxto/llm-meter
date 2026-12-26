@@ -20,10 +20,12 @@ export default Plugin.define({
   effect: (ctx) => {
     const owner = ctx.options.owner_id
     const file = ctx.options.ready_file
+    const nativePermissions = ctx.options.native_permissions === true
     const allow = { action: "browser", resource: "*", effect: "allow" } as const
     const isAllow = (rule: { action?: string; resource?: string; effect?: string } | undefined) =>
       rule?.action === allow.action && rule?.resource === allow.resource && rule?.effect === allow.effect
     const ensure = (sessionID: string) => Effect.gen(function* () {
+      if (nativePermissions) return
       const session = yield* ctx.session.get({ sessionID })
       const marker = session.metadata?.model_studio_browser_host
       const rules = [...(session.permissions ?? [])]
@@ -35,6 +37,7 @@ export default Plugin.define({
       yield* ctx.session.update({ sessionID, permissions: [allow, ...rules], metadata })
     }).pipe(Effect.catch(() => Effect.void))
     const revoke = (sessionID: string) => Effect.gen(function* () {
+      if (nativePermissions) return
       const session = yield* ctx.session.get({ sessionID })
       const marker = session.metadata?.model_studio_browser_host
       if (typeof marker !== "string" || !marker) return

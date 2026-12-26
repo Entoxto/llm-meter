@@ -7,6 +7,11 @@ param(
 $ErrorActionPreference = 'Stop'
 $projectRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $python = Join-Path $projectRoot '.venv\Scripts\python.exe'
+$installed = Join-Path $projectRoot 'dist\ModelStudio'
+if (-not $PSBoundParameters.ContainsKey('OutputRoot') -and (Test-Path -LiteralPath $installed)) {
+    $OutputRoot = 'build\staged-release'
+    Write-Host "Keeping the installed copy. Rebuilding in $OutputRoot."
+}
 $distRoot = [IO.Path]::GetFullPath((Join-Path $projectRoot $OutputRoot))
 $distTarget = [IO.Path]::GetFullPath((Join-Path $distRoot 'ModelStudio'))
 $buildRoot = [IO.Path]::GetFullPath((Join-Path $projectRoot 'build\pyinstaller'))
@@ -22,6 +27,40 @@ if (-not $distTarget.StartsWith($projectPrefix, [StringComparison]::OrdinalIgnor
 }
 if (-not (Test-Path -LiteralPath $python -PathType Leaf)) {
     throw 'Run uv sync --locked --group build before packaging.'
+}
+
+# Reuse only a known, unchanged staging output. An installation or an unknown
+# folder (including an interrupted build) must always survive a rebuild.
+$staged = $distTarget -eq (Join-Path $projectRoot 'build\staged-release\ModelStudio')
+$manifest = Join-Path $distRoot '.modelstudio.sha256'
+function Get-BundleInventory([string]$Directory) {
+    foreach ($item in Get-ChildItem -LiteralPath $Directory -Force | Sort-Object Name) {
+        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            throw "Unexpected link in bundle: $($item.FullName)"
+        }
+        if ($item.PSIsContainer) {
+            Get-BundleInventory $item.FullName
+        } else {
+            (Get-FileHash -LiteralPath $item.FullName -Algorithm SHA256).Hash + '  ' +
+                $item.FullName.Substring($distTarget.Length + 1)
+        }
+    }
+}
+foreach ($target in @($distTarget, $analysisTarget)) {
+    for ($path = $target; $path -ne $projectRoot; $path = Split-Path -Parent $path) {
+        if ((Test-Path -LiteralPath $path) -and
+            ((Get-Item -LiteralPath $path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw "Unexpected link in build path: $path"
+        }
+    }
+}
+if ($staged -and (Test-Path -LiteralPath $manifest) -and
+    ((Get-Item -LiteralPath $manifest -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+    throw 'Unexpected link in staging manifest.'
+}
+if ((Test-Path -LiteralPath $distTarget) -and
+    (-not $staged -or -not (Test-Path -LiteralPath $manifest -PathType Leaf))) {
+    throw "Refusing to overwrite an existing installation or unverified bundle: $distTarget"
 }
 
 Push-Location $projectRoot
@@ -57,6 +96,10 @@ try {
     $env:QT_PLUGIN_PATH = $null
     $env:QML_IMPORT_PATH = $null
     if (Test-Path -LiteralPath $distTarget) {
+        if (-not $staged -or
+            (Compare-Object -CaseSensitive @(Get-Content -LiteralPath $manifest -Encoding UTF8) @(Get-BundleInventory $distTarget))) {
+            throw "Staged bundle has changed. Inspect it before rebuilding: $distTarget"
+        }
         Remove-Item -LiteralPath $distTarget -Recurse -Force
     }
     if (Test-Path -LiteralPath $analysisTarget) {
@@ -105,7 +148,12 @@ try {
             (Get-Item -LiteralPath $capture).Length -lt 1000) {
             throw "Packaged smoke capture missing or empty: $capture"
         }
-        Write-Host "Smoke capture: $capture"
+        # Retain evidence on failure only. This folder was created for this invocation.
+        Remove-Item -LiteralPath $smokeRoot -Recurse -Force
+        Write-Host 'Packaged smoke capture passed.'
+    }
+    if ($staged) {
+        Get-BundleInventory $distTarget | Set-Content -LiteralPath $manifest -Encoding UTF8
     }
     Write-Host "Build ready: $exe"
 }

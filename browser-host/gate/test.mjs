@@ -6,14 +6,14 @@ import { join } from "node:path"
 import { Effect } from "effect"
 import gate from "../dist/gate/index.mjs"
 
-async function harness(record, lease) {
+async function harness(record, lease, native = false) {
   const folder = await mkdtemp(join(tmpdir(), "studio-browser-gate-"))
   const file = join(folder, "ready.json")
   if (lease) await writeFile(file, JSON.stringify(lease))
   let hook
   const updates = []
   const ctx = {
-    options: { owner_id: "owner", ready_file: file },
+    options: { owner_id: "owner", ready_file: file, native_permissions: native },
     session: {
       hook: (_name, callback) => Effect.sync(() => { hook = callback }),
       get: () => Effect.succeed(record),
@@ -23,6 +23,12 @@ async function harness(record, lease) {
   await Effect.runPromise(gate.effect(ctx))
   return { file, folder, updates, run: () => Effect.runPromise(hook({ sessionID: "ses_test" })) }
 }
+
+test("native browser permission management never adds a second grant", async () => {
+  const lease = { owner_id: "owner", sessions: ["ses_test"], updated_at: Date.now() / 1000 }
+  const h = await harness({ permissions: [{ action: "browser", resource: "*", effect: "deny" }] }, lease, true)
+  try { await h.run(); assert.equal(h.updates.length, 0) } finally { await rm(h.folder, { recursive: true }) }
+})
 
 test("fresh lease leaves attached session permissions untouched", async () => {
   const lease = { owner_id: "owner", sessions: ["ses_test"], updated_at: Date.now() / 1000 }

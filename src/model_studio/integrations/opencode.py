@@ -157,7 +157,8 @@ def _session_details(session: dict) -> tuple[str, str, int]:
     return model, host if host.endswith("/v1") else host + "/v1", context
 
 
-def connection_config(session: dict, major: int = 2, *, minor: int = 1, allow_subagents: bool = False) -> dict:
+def connection_config(session: dict, major: int = 2, *, minor: int = 1, allow_subagents: bool = False,
+                      native_permissions: bool = False) -> dict:
     model, base_url, context = _session_details(session)
     name = session.get("model_name") or session.get("model") or model
     # From 2.1 OpenCode fits each request to the space left after its input.
@@ -201,9 +202,11 @@ def connection_config(session: dict, major: int = 2, *, minor: int = 1, allow_su
     config = {"$schema": "https://opencode.ai/config.json",
             "model": {"providerID": provider, "model": catalog_model},
             "providers": {provider: definition},
-            # The private web server starts before its browser host attaches.
-            # Session-specific allow rules are added only after attachment.
-            "permissions": [{"action": "browser", "resource": "*", "effect": "deny"}]}
+            "permissions": []}
+    # Since 2.4 the browser plugin denies before attach and rechecks configured
+    # denies after granting access. An unconditional deny would block every call.
+    if not native_permissions:
+        config["permissions"].append({"action": "browser", "resource": "*", "effect": "deny"})
     if not allow_subagents:
         config["permissions"].append({"action": "subagent", "resource": "*", "effect": "deny"})
         # A session rule can override ordinary permissions. The policy still
@@ -394,10 +397,12 @@ def _launch(project: str, session: dict, configured: str, mode: str, *, allow_su
         raise ValueError("Папка проекта больше не существует. Выберите её заново.")
     binary = executable(configured)
     major, minor = _version(binary)
-    config = connection_config(session, major, minor=minor, allow_subagents=allow_subagents)
+    host_available = major >= 2 and mode == "web" and browser_host.available()
+    native_permissions = host_available and (major, minor) >= (2, 4)
+    config = connection_config(session, major, minor=minor, allow_subagents=allow_subagents,
+                               native_permissions=native_permissions)
     if major >= 2:
         _include_project_model_aliases(config, folder)
-    host_available = major >= 2 and mode == "web" and browser_host.available()
     if major >= 2 and not host_available:
         config["plugins"] = ["-opencode.browser"]
     identity = (str(folder), str(binary), session.get("session_id"),
@@ -435,7 +440,8 @@ def _launch(project: str, session: dict, configured: str, mode: str, *, allow_su
         root = _write_v2_config(config)
         if host_available:
             config["plugins"] = [{"package": str(browser_host.bundle_root() / "gate"),
-                "options": {"owner_id": browser_owner_id, "ready_file": str(root / "browser-ready.json")}}]
+                "options": {"owner_id": browser_owner_id, "ready_file": str(root / "browser-ready.json"),
+                            "native_permissions": native_permissions}}]
             (root / "opencode" / "opencode.json").write_text(
                 json.dumps(config, ensure_ascii=False, indent=2), encoding="utf-8")
         # V2 loads opencode.json from XDG_CONFIG_HOME. A private server is
@@ -465,7 +471,8 @@ def _launch(project: str, session: dict, configured: str, mode: str, *, allow_su
             url = _web_url(process)
             browser_state = {"status": "unavailable", "message": "Браузер модели недоступен в этой сборке; browser-инструменты отключены."}
             if host_available:
-                host = browser_host.BrowserHost(owner_id=browser_owner_id, ready_file=root / "browser-ready.json")
+                host = browser_host.BrowserHost(owner_id=browser_owner_id, ready_file=root / "browser-ready.json",
+                                                native_permissions=native_permissions)
                 owner["browser_host"] = host
                 disabled = threading.Event()
                 def host_failed():

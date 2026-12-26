@@ -31,7 +31,8 @@ def available() -> bool:
 class BrowserHost:
     """Credential-free public status, pipe-bound lifetime and bounded startup."""
 
-    def __init__(self, *, owner_id: str | None = None, ready_file: Path | None = None):
+    def __init__(self, *, owner_id: str | None = None, ready_file: Path | None = None,
+                 native_permissions: bool = False):
         self.process = None
         self._changed = threading.Event()
         self._lock = threading.Lock()
@@ -39,6 +40,7 @@ class BrowserHost:
         self._closed = False
         self._owner_id = owner_id or uuid4().hex
         self._ready_file = ready_file
+        self._native_permissions = native_permissions
         self._attached = set()
         self._file_lock = threading.Lock()
         self._heartbeat_stop = threading.Event()
@@ -70,9 +72,10 @@ class BrowserHost:
         session = response.get("data", response)
         if not self._same_project(session):
             return
-        change = grant_browser(session, self._owner_id) if enabled else revoke_browser(session, self._owner_id)
-        if change:
-            self._request(path, change)
+        if not self._native_permissions:
+            change = grant_browser(session, self._owner_id) if enabled else revoke_browser(session, self._owner_id)
+            if change:
+                self._request(path, change)
         with self._lock:
             if enabled:
                 self._attached.add(session_id)

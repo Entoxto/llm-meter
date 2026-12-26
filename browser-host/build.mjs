@@ -9,13 +9,16 @@ await build({
   target: "node22",
   format: "cjs",
   external: ["electron"],
+  // The pinned Desktop sources still import the pre-release HTTP entry point.
+  alias: { "effect/unstable/http": "effect/http" },
   plugins: [{
-    name: "narrow-effect-node-http",
+    name: "desktop-effect-compat",
     setup(build) {
       build.onResolve({ filter: /^@effect\/platform-node$/ }, () => ({ path: resolve("src/effect-node-http.ts") }))
-      build.onResolve({ filter: /^@effect\/platform-node-shared\// }, (args) => ({
-        path: resolve("node_modules/@effect/platform-node-shared/dist", args.path.slice("@effect/platform-node-shared/".length) + ".js"),
-      }))
+      const network = resolve("vendor/opencode/packages/desktop/src/main/browser/network.ts")
+      build.onResolve({ filter: /^effect$/ }, ({ importer }) => {
+        if (importer === network) return { path: resolve("src/effect-encoding.ts") }
+      })
     },
   }],
   sourcemap: false,

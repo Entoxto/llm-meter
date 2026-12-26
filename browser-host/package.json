@@ -6,28 +6,31 @@
   "main": "dist/app.cjs",
   "scripts": {
     "build": "node build.mjs",
-    "package:win": "npm run build && node package.mjs"
+    "package:win": "npm run build && node package.mjs",
+    "test": "npm run build && node --test gate/test.mjs"
   },
   "dependencies": {
-    "@effect/platform-node": "4.0.0-rc.112",
-    "@effect/platform-node-shared": "4.0.0-rc.112",
-    "@opencode/client": "2.0.15",
-    "@opencode/plugin": "2.0.15",
-    "@opencode/plugin-browser": "2.0.15",
-    "@opencode/schema": "2.0.15",
-    "devtools-protocol": "0.0.1687809",
-    "effect": "4.0.0-rc.112",
-    "lighthouse": "13.4.1",
-    "puppeteer-core": "25.9.0"
+    "@effect/platform-node": "4.1.0",
+    "@effect/platform-node-shared": "4.1.0",
+    "@opencode/client": "2.6.7",
+    "@opencode/plugin": "2.6.7",
+    "@opencode/plugin-browser": "2.6.7",
+    "@opencode/schema": "2.6.7",
+    "devtools-protocol": "0.0.1781925",
+    "effect": "4.1.0",
+    "lighthouse": "13.9.1",
+    "puppeteer-core": "26.3.0"
   },
   "devDependencies": {
-    "electron": "44.4.3",
-    "esbuild": "0.25.12"
+    "electron": "45.8.2",
+    "esbuild": "0.28.2"
+  },
+  "engines": {
+    "node": ">=22.19.0"
   },
   "overrides": {
-    "@effect/platform-node-shared": "4.0.0-rc.112",
-    "@effect/platform-node@4.0.0-rc.112": {
-      "@effect/platform-node-shared": "4.0.0-rc.112"
-    }
+    "minimatch": "11.0.27",
+    "tar": "8.2.1",
+    "glob": "15.0.15"
   }
 }

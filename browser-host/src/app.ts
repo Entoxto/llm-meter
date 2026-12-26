@@ -4,7 +4,7 @@ import { join, resolve } from "node:path"
 import { NodeHttpClient } from "@effect/platform-node"
 import { OpenCode } from "@opencode/client/effect"
 import { Effect, ManagedRuntime, Stream } from "effect"
-import { HttpClient, HttpClientRequest } from "effect/unstable/http"
+import { HttpClient, HttpClientRequest } from "effect/http"
 import { createBrowserPane } from "../vendor/opencode/packages/desktop/src/main/browser-pane"
 import { setBrowserEventSink } from "../vendor/opencode/packages/desktop/src/main/ipc-events"
 
@@ -124,7 +124,9 @@ function onPaneEvent(message: { bindingID: string; event: unknown }) {
   }
   if (event.type !== "state") return
   if (event.error) {
-    if (event.error === "browser.pane.replaced" || event.error === "browser.pane.unsupported") blocked.add(session)
+    // A cold OpenCode server may return rpc.unavailable while registering plugins.
+    // Retry through the bounded startup path. A replacement belongs to another host.
+    if (event.error === "browser.pane.replaced") blocked.add(session)
     drop(session, event.error)
     if (blocked.has(session)) return
     schedule(session)
@@ -176,6 +178,8 @@ async function attach(session: string) {
       output({ type: "ready", session_id: session })
     }
   } catch {
+    // A pane error can already have dropped this binding and scheduled its retry.
+    if (bindings.get(session) !== binding) return
     binding.attaching = false
     bindings.delete(session)
     if (!stopped) {

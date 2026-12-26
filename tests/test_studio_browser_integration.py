@@ -18,7 +18,6 @@ import threading
 import time
 import unittest
 from unittest.mock import patch
-from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -189,10 +188,11 @@ class StudioBrowserIntegrationTests(unittest.TestCase):
         return result
 
     def _api(self, result, method, path, payload=None):
-        link = self.urls[-1]
-        encoded = urlsplit(link).fragment
-        data = json.loads(base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)))
-        authorization = base64.b64encode((data["username"] + ":" + data["password"]).encode()).decode()
+        # Current OpenCode uses single-use /auth/connect URLs, older versions use fragments.
+        self.assertTrue(self.urls)
+        self.assertEqual(opencode._owned_web["url"], result["url"])
+        password = opencode._owned_web["password"]
+        authorization = base64.b64encode(("opencode:" + password).encode()).decode()
         request = Request(result["url"] + path,
                           data=json.dumps(payload).encode() if payload is not None else None,
                           headers={"Authorization": "Basic " + authorization,
@@ -211,7 +211,8 @@ class StudioBrowserIntegrationTests(unittest.TestCase):
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             session = self._api(result, "GET", "/api/session/" + session_id)["data"]
-            if (session.get("metadata") or {}).get("model_studio_browser_host"):
+            lease = opencode._owned_web["browser_host"]._ready_file
+            if session_id in json.loads(lease.read_text(encoding="utf-8"))["sessions"]:
                 return session
             time.sleep(.15)
         self.fail("Native browser host did not attach the new session")
@@ -277,11 +278,11 @@ class StudioBrowserIntegrationTests(unittest.TestCase):
         deny = {"action": "browser", "resource": "*", "effect": "deny"}
         session = self._new_session(result, [deny])
         attached = self._wait_for_attachment(result, session["id"])
-        self.assertEqual(attached["permissions"][-1], deny)
-        self.assertEqual(attached["permissions"][0]["effect"], "allow")
+        self.assertIn(deny, attached["permissions"])
         self._api(result, "POST", "/api/session/" + session["id"] + "/prompt",
                   {"text": "Inspect the local browser page."})
         messages = self._wait_message(result, session["id"], "Browser check finished")
+        self.assertEqual(self.page.requests, 0)
         self.assertNotIn("HTTP fixture proof 417", messages)
         self.assertNotIn("browser.disconnected", messages)
 
