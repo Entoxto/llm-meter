@@ -937,7 +937,7 @@ class Studio(QObject):
 
     @Slot(str)
     def startFor(self, destination):
-        if destination not in ("chat", "opencode") or self.busy:
+        if destination not in ("chat", "opencode", "codex") or self.busy:
             return
         try:
             config = self._config()
@@ -961,6 +961,10 @@ class Studio(QObject):
                 return
             if destination == "chat":
                 self.newChat()
+            elif destination == "codex":
+                from model_studio.integrations.codex import open_switcher
+                self._submit("codex", lambda: open_switcher(self.paths["logs"], session["session_id"]),
+                             lambda _: self._update(notice="Подтвердите выбор модели в переключателе Codex."))
             else:
                 projects = [saved, *(p for p in self.projects if p["id"] != saved["id"])]
                 self._update(selectedProject=saved, projects=projects)

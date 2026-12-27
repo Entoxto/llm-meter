@@ -203,6 +203,33 @@ class LaunchProfileUiTests(unittest.TestCase):
         self.assertTrue(reason.property("visible"))
         self.assertRegex(reason.property("text"), "[А-Яа-я]")
 
+    def test_codex_button_waits_for_matching_session_before_opening_picker(self):
+        from unittest.mock import patch
+
+        self.window.resize(752, 640)
+        QTest.qWait(70)
+        for name in ("codexButton", "tuneButton", "openManualLaunchButton"):
+            button = self.item(name)
+            right = button.mapToScene(QPointF(button.width(), 0)).x()
+            self.assertLessEqual(right, self.window.width(), name)
+
+        with patch("model_studio.integrations.codex.open_switcher") as open_switcher:
+            self.click("codexButton")
+            self.assertNotIn("codex", self.workers.jobs)
+            self.workers.complete("start")
+            self.core.snapshot["config"] = {"model_id": "unexpected"}
+            self.studio._pump()
+            self.assertNotIn("codex", self.workers.jobs)
+
+            self.click("codexButton")
+            self.workers.complete("start")
+            self.studio._pump()
+            open_switcher.assert_not_called()
+            self.workers.complete("codex")
+            self.studio._pump()
+            open_switcher.assert_called_once_with(self.paths["logs"], self.core.snapshot["session_id"])
+            self.assertIn("Подтвердите", self.studio.notice)
+
     def test_opencode_mode_applies_to_both_project_actions(self):
         from unittest.mock import patch
 

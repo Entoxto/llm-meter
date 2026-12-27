@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from model_studio.integrations.codex import publish_session
+from model_studio.integrations.codex import publish_session, open_switcher
 from model_studio.session import SessionController
 
 
@@ -35,6 +35,19 @@ class CodexSessionTests(unittest.TestCase):
                 with self.assertRaises(FileNotFoundError):
                     codex.open_switcher(root / "logs", "missing")
             self.assertEqual(launch.call_count, 2)
+
+    def test_switcher_targets_confirmed_session_without_applying_profile(self):
+        with tempfile.TemporaryDirectory() as root:
+            script = Path(root) / "switcher.ps1"
+            script.touch()
+            with patch.dict(os.environ, CODEX_SWITCHER_SCRIPT=str(script)), patch("subprocess.Popen") as run:
+                open_switcher(Path(root) / "logs", "test-session")
+                self.assertEqual(run.call_args.args[0][-2:], ["-InitialProfile", "local_models"])
+                self.assertEqual(run.call_args.kwargs["env"]["CODEX_SWITCHER_SESSION"], "test-session")
+                self.assertEqual(run.call_args.kwargs["env"]["MODEL_STUDIO_DATA_DIR"], str(Path(root).resolve()))
+                script.unlink()
+                with self.assertRaises(FileNotFoundError):
+                    open_switcher(Path(root) / "logs", "test-session")
 
     def test_exports_only_connection_fields_and_replaces_old_state(self):
         with tempfile.TemporaryDirectory() as root:

@@ -180,10 +180,13 @@ Item {
             Text { visible: !!page.v(bridge.session,"error",""); text: page.v(bridge.session,"error",""); color: Theme.muted; font.pixelSize: 12; Layout.fillWidth: true; wrapMode: Text.WordWrap }
             Flow {
                 visible: !page.manual && !page.needsModel
-                Layout.fillWidth: true; spacing: 10
+                Layout.fillWidth: true; Layout.maximumWidth: modelHeader.Layout.maximumWidth; spacing: 10
                 StudioButton { objectName: "startChatButton"; text: "Начать чат"; iconName: "message"; primary: true
                     enabled: page.startable() && !bridge.busy; onClicked: bridge.startFor("chat") }
                 StudioButton { objectName: "openCodeButton"; action: openProjectInOpenCode; iconName: "external-link" }
+                StudioButton { objectName: "codexButton"; text: "В Codex"; iconName: "external-link"
+                    Accessible.description: "Запустить модель и открыть переключатель Codex для подтверждения"
+                    enabled: page.startable() && !page.bridge.busy; onClicked: page.bridge.startFor("codex") }
                 StudioButton { objectName: "tuneButton"; text: "Подобрать настройки"; iconName: "adjustments"
                     enabled: page.startable(); onClicked: host.openModelResearch(bridge.selectedModel.id, "adaptive") }
                 StudioButton { objectName: "openManualLaunchButton"; text: "Настроить вручную"; iconName: "adjustments"; subtle: true; onClicked: page.showManual(true) }
